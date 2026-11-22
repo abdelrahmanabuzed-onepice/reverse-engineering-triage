@@ -1,0 +1,174 @@
+"""PE Import and Export table dumper with suspicious API detection.
+
+Parses Import Address Tables (IAT) and Export tables from PE binaries,
+categorizing function imports and highlighting security-sensitive APIs.
+"""
+
+import sys
+import argparse
+from pathlib import Path
+from typing import Dict, Any, Optional, List, Set
+
+SUSPICIOUS_API_TAXONOMY = {
+    "Process Injection": {
+        "VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread",
+        "QueueUserAPC", "SetThreadContext", "NtWriteVirtualMemory",
+        "RtlCreateUserThread", "OpenProcess",
+    },
+    "Dynamic Resolution": {
+        "GetProcAddress", "LoadLibraryA", "LoadLibraryW", "LoadLibraryExA",
+        "LoadLibraryExW", "LdrLoadDll", "LdrGetProcedureAddress",
+    },
+    "Persistence & Service": {
+        "RegSetValueExA", "RegSetValueExW", "RegCreateKeyA", "RegCreateKeyW",
+        "CreateServiceA", "CreateServiceW", "OpenSCManagerA",
+    },
+    "Anti-Analysis & Debugging": {
+        "IsDebuggerPresent", "CheckRemoteDebuggerPresent", "OutputDebugStringA",
+        "NtQueryInformationProcess", "FindWindowA", "FindWindowW",
+    },
+    "Egress & Networking": {
+        "InternetOpenA", "InternetOpenW", "InternetConnectA", "URLDownloadToFileA",
+        "URLDownloadToFileW", "WSAStartup", "connect", "send", "recv",
+    },
+    "System Hooking": {
+        "SetWindowsHookExA", "SetWindowsHookExW", "GetAsyncKeyState",
+        "GetKeyState", "RegisterHotKey",
+    },
+}
+
+
+def dump_pe_tables(data_bytes: bytes) -> Dict[str, Any]:
+    """Parse PE imports and exports using pefile."""
+    try:
+        import pefile
+    except ImportError:
+        return {
+            "error": "pefile library required for full IAT parsing.",
+            "imports": {},
+            "exports": [],
+            "suspicious_apis": {},
+        }
+
+    try:
+        pe = pefile.PE(data=data_bytes, fast_load=False)
+    except Exception as exc:
+        raise ValueError(f"PE parsing failed: {exc}")
+
+    imports_dict: Dict[str, List[str]] = {}
+    flagged_apis: Dict[str, List[str]] = {cat: [] for cat in SUSPICIOUS_API_TAXONOMY}
+    total_imports = 0
+
+    if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+        for entry in pe.DIRECTORY_ENTRY_IMPORT:
+            dll_name = entry.dll.decode("utf-8", errors="replace").lower()
+            funcs = []
+            for imp in entry.imports:
+                fn_name = imp.name.decode("utf-8", errors="replace") if imp.name else f"Ordinal({imp.ordinal})"
+                funcs.append(fn_name)
+                total_imports += 1
+
+                for cat, api_set in SUSPICIOUS_API_TAXONOMY.items():
+                    if fn_name in api_set:
+                        flagged_apis[cat].append(f"{dll_name}!{fn_name}")
+            imports_dict[dll_name] = funcs
+
+    exports_list: List[Dict[str, Any]] = []
+    if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
+        for exp in pe.DIRECTORY_ENTRY_EXPORT.symbols:
+            fn_name = exp.name.decode("utf-8", errors="replace") if exp.name else None
+            exports_list.append({
+                "name": fn_name,
+                "ordinal": exp.ordinal,
+                "address": hex(exp.address),
+            })
+
+    # Filter out empty flagged categories
+    flagged_apis = {k: v for k, v in flagged_apis.items() if v}
+
+    return {
+        "dll_count": len(imports_dict),
+        "total_imports": total_imports,
+        "imports": imports_dict,
+        "export_count": len(exports_list),
+        "exports": exports_list,
+        "suspicious_apis": flagged_apis,
+        "has_suspicious_apis": len(flagged_apis) > 0,
+    }
+
+
+def execute_pe_import_export_dumper(
+    file_path: Optional[str] = None,
+    data_bytes: Optional[bytes] = None,
+    filter_suspicious: bool = False
+) -> Dict[str, Any]:
+    """Execute import/export table extraction and suspicious API triage."""
+    if data_bytes is not None:
+        return dump_pe_tables(data_bytes)
+
+    if not file_path:
+        return {
+            "dll_count": 0,
+            "total_imports": 0,
+            "imports": {},
+            "export_count": 0,
+            "exports": [],
+            "suspicious_apis": {},
+            "has_suspicious_apis": False,
+            "note": "No PE file supplied. Pass --file to inspect imports and exports.",
+        }
+
+    p = Path(file_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"File not found: {file_path}")
+
+    raw = p.read_bytes()
+    res = dump_pe_tables(raw)
+    res["file_name"] = p.name
+
+    if filter_suspicious:
+        # Return only suspicious APIs and corresponding DLLs
+        filtered_imports = {}
+        for dll, funcs in res["imports"].items():
+            sus = [f for f in funcs if any(f in api_set for api_set in SUSPICIOUS_API_TAXONOMY.values())]
+            if sus:
+                filtered_imports[dll] = sus
+        res["imports"] = filtered_imports
+
+    return res
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Dump PE Import Address Table (IAT) and Exports with suspicious API detection."
+    )
+    parser.add_argument("--file", "-f", default=None, help="Path to target PE binary.")
+    parser.add_argument("--filter-suspicious", "-s", action="store_true", help="Display only flagged suspicious APIs.")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Main CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    res = execute_pe_import_export_dumper(
+        file_path=args.file,
+        filter_suspicious=args.filter_suspicious
+    )
+    if not args.file and "note" in res:
+        print(res["note"])
+        return 0
+
+    print(f"File: {res.get('file_name', 'buffer')}")
+    print(f"Imported DLLs: {res['dll_count']} ({res['total_imports']} total imports)")
+    print(f"Exported Symbols: {res['export_count']}")
+    if res["suspicious_apis"]:
+        print("\n[!] Flagged Suspicious APIs Detected:")
+        for category, apis in res["suspicious_apis"].items():
+            print(f"  [{category}]: {', '.join(apis)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

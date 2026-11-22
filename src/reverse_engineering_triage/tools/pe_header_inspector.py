@@ -1,0 +1,175 @@
+"""Portable Executable (PE) header parser and architecture inspector.
+
+Parses DOS MZ header, COFF File Header, and PE32/PE32+ Optional Header
+structures using binary struct unpacking.
+"""
+
+import sys
+import time
+import struct
+import argparse
+from pathlib import Path
+from typing import Dict, Any, Optional, List
+
+MACHINE_TYPES = {
+    0x014C: "Intel 386 (x86)",
+    0x8664: "AMD64 (x86-64)",
+    0x0200: "Intel Itanium",
+    0xAA64: "ARM64 Little-Endian",
+    0x01C0: "ARM Little-Endian",
+}
+
+SUBSYSTEM_TYPES = {
+    1: "Native / Driver",
+    2: "Windows GUI",
+    3: "Windows CUI (Console)",
+    7: "POSIX CUI",
+    9: "Windows CE GUI",
+    10: "EFI Application",
+}
+
+
+def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
+    """Parse PE structures directly from binary data buffer."""
+    if len(raw_bytes) < 64:
+        raise ValueError("Buffer too small for DOS header (<64 bytes).")
+
+    # Check DOS header magic (MZ)
+    dos_magic = raw_bytes[:2]
+    if dos_magic != b"MZ":
+        raise ValueError(f"Invalid DOS signature: expected MZ, found {dos_magic!r}")
+
+    # Read e_lfanew at offset 0x3C
+    e_lfanew = struct.unpack_from("<I", raw_bytes, 0x3C)[0]
+    if e_lfanew + 24 > len(raw_bytes):
+        raise ValueError(f"Invalid e_lfanew offset {e_lfanew}: exceeds buffer size.")
+
+    # Check PE signature
+    pe_sig = raw_bytes[e_lfanew:e_lfanew + 4]
+    if pe_sig != b"PE\x00\x00":
+        raise ValueError(f"Invalid PE signature: expected PE\\0\\0, found {pe_sig!r}")
+
+    # Parse COFF File Header (20 bytes at e_lfanew + 4)
+    coff_offset = e_lfanew + 4
+    machine, num_sections, timedatestamp, _, _, size_opt_hdr, characteristics = struct.unpack_from(
+        "<HHIIIHH", raw_bytes, coff_offset
+    )
+
+    machine_desc = MACHINE_TYPES.get(machine, f"Unknown (0x{machine:04X})")
+    is_dll = bool(characteristics & 0x2000)
+    is_exe = bool(characteristics & 0x0002)
+
+    timestamp_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(timedatestamp))
+
+    # Parse Optional Header if present
+    opt_offset = coff_offset + 20
+    opt_magic = None
+    opt_magic_desc = "None"
+    entry_point = None
+    image_base = None
+    subsystem_desc = "Unknown"
+    aslr_enabled = False
+    dep_enabled = False
+
+    if size_opt_hdr >= 28 and opt_offset + size_opt_hdr <= len(raw_bytes):
+        opt_magic = struct.unpack_from("<H", raw_bytes, opt_offset)[0]
+        if opt_magic == 0x010B:
+            opt_magic_desc = "PE32 (32-bit)"
+            entry_point = struct.unpack_from("<I", raw_bytes, opt_offset + 16)[0]
+            image_base = struct.unpack_from("<I", raw_bytes, opt_offset + 28)[0]
+            if size_opt_hdr >= 70:
+                subsystem = struct.unpack_from("<H", raw_bytes, opt_offset + 68)[0]
+                subsystem_desc = SUBSYSTEM_TYPES.get(subsystem, f"Other ({subsystem})")
+                dll_chars = struct.unpack_from("<H", raw_bytes, opt_offset + 70)[0]
+                aslr_enabled = bool(dll_chars & 0x0040)
+                dep_enabled = bool(dll_chars & 0x0100)
+        elif opt_magic == 0x020B:
+            opt_magic_desc = "PE32+ (64-bit)"
+            entry_point = struct.unpack_from("<I", raw_bytes, opt_offset + 16)[0]
+            image_base = struct.unpack_from("<Q", raw_bytes, opt_offset + 24)[0]
+            if size_opt_hdr >= 86:
+                subsystem = struct.unpack_from("<H", raw_bytes, opt_offset + 68)[0]
+                subsystem_desc = SUBSYSTEM_TYPES.get(subsystem, f"Other ({subsystem})")
+                dll_chars = struct.unpack_from("<H", raw_bytes, opt_offset + 70)[0]
+                aslr_enabled = bool(dll_chars & 0x0040)
+                dep_enabled = bool(dll_chars & 0x0100)
+
+    return {
+        "is_pe": True,
+        "machine": machine,
+        "architecture": machine_desc,
+        "sections_count": num_sections,
+        "compile_timestamp": timedatestamp,
+        "compile_time_utc": timestamp_str,
+        "is_dll": is_dll,
+        "is_executable": is_exe,
+        "optional_header_magic": opt_magic_desc,
+        "entry_point_rva": hex(entry_point) if entry_point is not None else None,
+        "image_base": hex(image_base) if image_base is not None else None,
+        "subsystem": subsystem_desc,
+        "aslr_support": aslr_enabled,
+        "dep_support": dep_enabled,
+    }
+
+
+def execute_pe_header_inspector(
+    file_path: Optional[str] = None,
+    data_bytes: Optional[bytes] = None
+) -> Dict[str, Any]:
+    """Execute PE header inspection on file path or raw bytes."""
+    if data_bytes is not None:
+        return parse_pe_bytes(data_bytes)
+
+    if not file_path:
+        return {
+            "is_pe": False,
+            "architecture": "None",
+            "sections_count": 0,
+            "compile_timestamp": 0,
+            "note": "No PE binary file specified. Provide --file path to inspect.",
+        }
+
+    p = Path(file_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Target binary file not found: {file_path}")
+
+    raw = p.read_bytes()
+    res = parse_pe_bytes(raw)
+    res["file_name"] = p.name
+    res["file_size_bytes"] = len(raw)
+    return res
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        description="Parse PE headers, compile timestamps, architectures, and subsystem security flags."
+    )
+    parser.add_argument("--file", "-f", default=None, help="Path to executable or DLL binary.")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Main CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        res = execute_pe_header_inspector(file_path=args.file)
+        if not res.get("is_pe"):
+            print(res.get("note", "No PE file supplied."))
+            return 0
+        print(f"File: {res.get('file_name', 'buffer')}")
+        print(f"Architecture: {res['architecture']}")
+        print(f"Format: {res['optional_header_magic']}")
+        print(f"Sections: {res['sections_count']}")
+        print(f"Compile Time: {res['compile_time_utc']}")
+        print(f"Subsystem: {res['subsystem']}")
+        print(f"Entry Point: {res['entry_point_rva']}")
+        print(f"ASLR: {res['aslr_support']} | DEP: {res['dep_support']}")
+    except Exception as exc:
+        print(f"Inspection error: {exc}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
