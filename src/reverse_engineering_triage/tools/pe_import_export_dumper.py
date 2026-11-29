@@ -53,7 +53,16 @@ def dump_pe_tables(data_bytes: bytes) -> Dict[str, Any]:
     try:
         pe = pefile.PE(data=data_bytes, fast_load=False)
     except Exception as exc:
-        raise ValueError(f"PE parsing failed: {exc}")
+        return {
+            "error": f"PE parsing failed: {exc}",
+            "dll_count": 0,
+            "total_imports": 0,
+            "imports": {},
+            "export_count": 0,
+            "exports": [],
+            "suspicious_apis": {},
+            "has_suspicious_apis": False,
+        }
 
     imports_dict: Dict[str, List[str]] = {}
     flagged_apis: Dict[str, List[str]] = {cat: [] for cat in SUSPICIOUS_API_TAXONOMY}

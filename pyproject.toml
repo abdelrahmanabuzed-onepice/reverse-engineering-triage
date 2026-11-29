@@ -19,7 +19,10 @@ classifiers = [
     "Topic :: Security",
     "Topic :: Software Development :: Disassemblers",
 ]
-dependencies = []
+dependencies = [
+    "pefile>=2023.2.7",
+    "capstone>=5.0.0",
+]
 
 [project.scripts]
 re-triage-cli = "reverse_engineering_triage.cli:main"

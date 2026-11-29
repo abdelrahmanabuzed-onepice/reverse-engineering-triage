@@ -35,3 +35,13 @@ def test_cli_subcommand_dispatch():
     """Verify dispatching subcommands invokes the appropriate tool."""
     res = main(["disassemble", "--hex", "90c3"])
     assert res == 0
+
+
+def test_cli_forwards_file_argument(tmp_path, capsys):
+    """Verify subcommand --file flag is forwarded to the tool handler."""
+    sample = tmp_path / "sample.bin"
+    sample.write_bytes(b"\x7fELF" + b"\x00" * 16)
+    res = main(["file-magic", "--file", str(sample)])
+    assert res == 0
+    captured = capsys.readouterr()
+    assert "ELF" in captured.out

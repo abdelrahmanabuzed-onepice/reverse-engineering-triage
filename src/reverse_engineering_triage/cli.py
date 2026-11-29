@@ -136,8 +136,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.print_help()
         return 0
 
-    args, remaining = parser.parse_known_args(argv)
-
     handlers = {
         "pe-header": main_pe_header,
         "pe-imports-exports": main_pe_dumper,
@@ -151,11 +149,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         "shellcode-analyzer": main_shellcode,
     }
 
-    handler = handlers.get(args.subcommand)
+    handler = handlers.get(argv[0])
     if handler:
-        return handler(remaining)
+        return handler(argv[1:])
 
-    parser.print_help()
+    parser.parse_args(argv)
     return 0
 
 
