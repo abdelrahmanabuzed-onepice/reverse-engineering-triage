@@ -1,15 +1,17 @@
-"""Portable Executable (PE) header parser and architecture inspector.
+"""Portable Executable (PE) header parser and security mitigation inspector."""
 
-Parses DOS MZ header, COFF File Header, and PE32/PE32+ Optional Header
-structures using binary struct unpacking.
-"""
+from __future__ import annotations
 
+import hashlib
+import re
 import sys
 import time
 import struct
 import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List
+
+from reverse_engineering_triage.tools._privacy import sanitize_binary_text
 
 MACHINE_TYPES = {
     0x014C: "Intel 386 (x86)",
@@ -29,8 +31,21 @@ SUBSYSTEM_TYPES = {
 }
 
 
+_PDB_PATH_RE = re.compile(rb"[A-Za-z]:[\\/][^\x00\r\n]{3,200}\.pdb\b", re.IGNORECASE)
+
+
+def extract_pdb_debug_paths(raw_bytes: bytes) -> List[str]:
+    """Extract and sanitize embedded Windows .pdb symbol paths from PE payloads."""
+    seen: List[str] = []
+    for match in _PDB_PATH_RE.findall(raw_bytes):
+        safe = sanitize_binary_text(match.decode("utf-8", errors="replace"))
+        if safe not in seen:
+            seen.append(safe)
+    return seen
+
+
 def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
-    """Parse PE structures directly from binary data buffer."""
+    """Parse PE structures, ASLR/DEP/CFG mitigations, and sanitized PDB debug artifacts."""
     if len(raw_bytes) < 64:
         raise ValueError("Buffer too small for DOS header (<64 bytes).")
 
@@ -69,33 +84,68 @@ def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
     image_base = None
     subsystem_desc = "Unknown"
     aslr_enabled = False
+    high_entropy_va = False
+    force_integrity = False
     dep_enabled = False
+    cfg_enabled = False
+    no_seh = False
+    has_authenticode_dir = False
 
     if size_opt_hdr >= 28 and opt_offset + size_opt_hdr <= len(raw_bytes):
         opt_magic = struct.unpack_from("<H", raw_bytes, opt_offset)[0]
-        if opt_magic == 0x010B:
-            opt_magic_desc = "PE32 (32-bit)"
+        if opt_magic in (0x010B, 0x020B):
+            is_pe32_plus = opt_magic == 0x020B
+            opt_magic_desc = "PE32+ (64-bit)" if is_pe32_plus else "PE32 (32-bit)"
             entry_point = struct.unpack_from("<I", raw_bytes, opt_offset + 16)[0]
-            image_base = struct.unpack_from("<I", raw_bytes, opt_offset + 28)[0]
-            if size_opt_hdr >= 70:
+            image_base = struct.unpack_from("<Q" if is_pe32_plus else "<I", raw_bytes, opt_offset + (24 if is_pe32_plus else 28))[0]
+            if size_opt_hdr >= 72:
                 subsystem = struct.unpack_from("<H", raw_bytes, opt_offset + 68)[0]
                 subsystem_desc = SUBSYSTEM_TYPES.get(subsystem, f"Other ({subsystem})")
                 dll_chars = struct.unpack_from("<H", raw_bytes, opt_offset + 70)[0]
+                high_entropy_va = bool(dll_chars & 0x0020)
                 aslr_enabled = bool(dll_chars & 0x0040)
+                force_integrity = bool(dll_chars & 0x0080)
                 dep_enabled = bool(dll_chars & 0x0100)
-        elif opt_magic == 0x020B:
-            opt_magic_desc = "PE32+ (64-bit)"
-            entry_point = struct.unpack_from("<I", raw_bytes, opt_offset + 16)[0]
-            image_base = struct.unpack_from("<Q", raw_bytes, opt_offset + 24)[0]
-            if size_opt_hdr >= 86:
-                subsystem = struct.unpack_from("<H", raw_bytes, opt_offset + 68)[0]
-                subsystem_desc = SUBSYSTEM_TYPES.get(subsystem, f"Other ({subsystem})")
-                dll_chars = struct.unpack_from("<H", raw_bytes, opt_offset + 70)[0]
-                aslr_enabled = bool(dll_chars & 0x0040)
-                dep_enabled = bool(dll_chars & 0x0100)
+                no_seh = bool(dll_chars & 0x0400)
+                cfg_enabled = bool(dll_chars & 0x4000)
+
+            rva_count_rel = 108 if is_pe32_plus else 92
+            dd_rel = rva_count_rel + 4
+            sec_entry_end_rel = dd_rel + (4 * 8) + 8
+            if size_opt_hdr >= sec_entry_end_rel:
+                num_rvas = struct.unpack_from("<I", raw_bytes, opt_offset + rva_count_rel)[0]
+                if num_rvas > 4:
+                    sec_va, sec_sz = struct.unpack_from("<II", raw_bytes, opt_offset + dd_rel + 32)
+                    has_authenticode_dir = sec_va > 0 and sec_sz > 0
+
+    section_headers_start = opt_offset + size_opt_hdr
+    mapped_end = section_headers_start + (num_sections * 40)
+    for idx in range(num_sections):
+        sec_off = section_headers_start + (idx * 40)
+        if sec_off + 40 > len(raw_bytes):
+            break
+        _, _, raw_size, raw_ptr = struct.unpack_from("<IIII", raw_bytes, sec_off + 8)
+        if raw_size > 0 and raw_ptr + raw_size <= len(raw_bytes):
+            mapped_end = max(mapped_end, raw_ptr + raw_size)
+    overlay_bytes = max(0, len(raw_bytes) - mapped_end) if mapped_end <= len(raw_bytes) else 0
+
+    pdb_paths = extract_pdb_debug_paths(raw_bytes)
+    missing_mitigations: List[str] = []
+    if opt_magic in (0x010B, 0x020B):
+        if not aslr_enabled:
+            missing_mitigations.append("ASLR (DYNAMIC_BASE)")
+        if opt_magic == 0x020B and not high_entropy_va:
+            missing_mitigations.append("HIGH_ENTROPY_VA")
+        if not dep_enabled:
+            missing_mitigations.append("DEP (NX_COMPAT)")
+        if not cfg_enabled:
+            missing_mitigations.append("CFG (GUARD_CF)")
+        if not has_authenticode_dir:
+            missing_mitigations.append("Authenticode Signature")
 
     return {
         "is_pe": True,
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "machine": machine,
         "architecture": machine_desc,
         "sections_count": num_sections,
@@ -108,7 +158,15 @@ def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
         "image_base": hex(image_base) if image_base is not None else None,
         "subsystem": subsystem_desc,
         "aslr_support": aslr_enabled,
+        "high_entropy_va": high_entropy_va,
+        "force_integrity": force_integrity,
         "dep_support": dep_enabled,
+        "cfg_support": cfg_enabled,
+        "no_seh": no_seh,
+        "has_authenticode_dir": has_authenticode_dir,
+        "missing_mitigations": missing_mitigations,
+        "overlay_bytes": overlay_bytes,
+        "pdb_debug_paths": pdb_paths,
     }
 
 

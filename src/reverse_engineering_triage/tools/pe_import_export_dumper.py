@@ -4,16 +4,21 @@ Parses Import Address Tables (IAT) and Export tables from PE binaries,
 categorizing function imports and highlighting security-sensitive APIs.
 """
 
+from __future__ import annotations
+
+import hashlib
 import sys
 import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Set
 
+from reverse_engineering_triage.tools._privacy import sanitize_binary_text
+
 SUSPICIOUS_API_TAXONOMY = {
     "Process Injection": {
-        "VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread",
-        "QueueUserAPC", "SetThreadContext", "NtWriteVirtualMemory",
-        "RtlCreateUserThread", "OpenProcess",
+        "VirtualAllocEx", "VirtualProtect", "VirtualProtectEx", "WriteProcessMemory",
+        "CreateRemoteThread", "QueueUserAPC", "SetThreadContext", "NtWriteVirtualMemory",
+        "NtAllocateVirtualMemory", "RtlCreateUserThread", "OpenProcess",
     },
     "Dynamic Resolution": {
         "GetProcAddress", "LoadLibraryA", "LoadLibraryW", "LoadLibraryExA",
@@ -25,11 +30,12 @@ SUSPICIOUS_API_TAXONOMY = {
     },
     "Anti-Analysis & Debugging": {
         "IsDebuggerPresent", "CheckRemoteDebuggerPresent", "OutputDebugStringA",
-        "NtQueryInformationProcess", "FindWindowA", "FindWindowW",
+        "NtQueryInformationProcess", "CreateToolhelp32Snapshot", "FindWindowA", "FindWindowW",
     },
     "Egress & Networking": {
-        "InternetOpenA", "InternetOpenW", "InternetConnectA", "URLDownloadToFileA",
-        "URLDownloadToFileW", "WSAStartup", "connect", "send", "recv",
+        "InternetOpenA", "InternetOpenW", "InternetConnectA", "WinHttpOpen",
+        "WinHttpSendRequest", "URLDownloadToFileA", "URLDownloadToFileW",
+        "WSAStartup", "connect", "send", "recv",
     },
     "System Hooking": {
         "SetWindowsHookExA", "SetWindowsHookExW", "GetAsyncKeyState",
@@ -50,11 +56,52 @@ def dump_pe_tables(data_bytes: bytes) -> Dict[str, Any]:
             "suspicious_apis": {},
         }
 
+    pe = None
     try:
         pe = pefile.PE(data=data_bytes, fast_load=False)
+        imports_dict: Dict[str, List[str]] = {}
+        flagged_apis: Dict[str, List[str]] = {cat: [] for cat in SUSPICIOUS_API_TAXONOMY}
+        total_imports = 0
+
+        if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+            for entry in pe.DIRECTORY_ENTRY_IMPORT:
+                dll_name = entry.dll.decode("utf-8", errors="replace").lower()
+                funcs = []
+                for imp in entry.imports:
+                    fn_name = imp.name.decode("utf-8", errors="replace") if imp.name else f"Ordinal({imp.ordinal})"
+                    funcs.append(fn_name)
+                    total_imports += 1
+
+                    for cat, api_set in SUSPICIOUS_API_TAXONOMY.items():
+                        if fn_name in api_set:
+                            flagged_apis[cat].append(f"{dll_name}!{fn_name}")
+                imports_dict[dll_name] = funcs
+
+        exports_list: List[Dict[str, Any]] = []
+        if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
+            for exp in pe.DIRECTORY_ENTRY_EXPORT.symbols:
+                fn_name = exp.name.decode("utf-8", errors="replace") if exp.name else None
+                exports_list.append({
+                    "name": fn_name,
+                    "ordinal": exp.ordinal,
+                    "address": hex(exp.address),
+                })
+
+        flagged_apis = {k: v for k, v in flagged_apis.items() if v}
+
+        return {
+            "sha256": hashlib.sha256(data_bytes).hexdigest(),
+            "dll_count": len(imports_dict),
+            "total_imports": total_imports,
+            "imports": imports_dict,
+            "export_count": len(exports_list),
+            "exports": exports_list,
+            "suspicious_apis": flagged_apis,
+            "has_suspicious_apis": len(flagged_apis) > 0,
+        }
     except Exception as exc:
         return {
-            "error": f"PE parsing failed: {exc}",
+            "error": sanitize_binary_text(f"PE parsing failed: {exc}"),
             "dll_count": 0,
             "total_imports": 0,
             "imports": {},
@@ -63,47 +110,9 @@ def dump_pe_tables(data_bytes: bytes) -> Dict[str, Any]:
             "suspicious_apis": {},
             "has_suspicious_apis": False,
         }
-
-    imports_dict: Dict[str, List[str]] = {}
-    flagged_apis: Dict[str, List[str]] = {cat: [] for cat in SUSPICIOUS_API_TAXONOMY}
-    total_imports = 0
-
-    if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
-        for entry in pe.DIRECTORY_ENTRY_IMPORT:
-            dll_name = entry.dll.decode("utf-8", errors="replace").lower()
-            funcs = []
-            for imp in entry.imports:
-                fn_name = imp.name.decode("utf-8", errors="replace") if imp.name else f"Ordinal({imp.ordinal})"
-                funcs.append(fn_name)
-                total_imports += 1
-
-                for cat, api_set in SUSPICIOUS_API_TAXONOMY.items():
-                    if fn_name in api_set:
-                        flagged_apis[cat].append(f"{dll_name}!{fn_name}")
-            imports_dict[dll_name] = funcs
-
-    exports_list: List[Dict[str, Any]] = []
-    if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
-        for exp in pe.DIRECTORY_ENTRY_EXPORT.symbols:
-            fn_name = exp.name.decode("utf-8", errors="replace") if exp.name else None
-            exports_list.append({
-                "name": fn_name,
-                "ordinal": exp.ordinal,
-                "address": hex(exp.address),
-            })
-
-    # Filter out empty flagged categories
-    flagged_apis = {k: v for k, v in flagged_apis.items() if v}
-
-    return {
-        "dll_count": len(imports_dict),
-        "total_imports": total_imports,
-        "imports": imports_dict,
-        "export_count": len(exports_list),
-        "exports": exports_list,
-        "suspicious_apis": flagged_apis,
-        "has_suspicious_apis": len(flagged_apis) > 0,
-    }
+    finally:
+        if pe is not None:
+            pe.close()
 
 
 def execute_pe_import_export_dumper(

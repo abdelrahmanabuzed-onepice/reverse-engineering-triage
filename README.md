@@ -1,5 +1,9 @@
 # Reverse Engineering Triage
 
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)](https://www.python.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Portfolio Hub](https://img.shields.io/badge/Portfolio-reverse--engineering--triage-0ea5e9)](https://abdelrahmanabuzed-onepice.github.io/#reverse-engineering-triage)
+
 A modular binary triage and static reverse engineering toolkit engineered in Python. It provides automated tools for Portable Executable (PE) header inspection, Import/Export Address Table auditing, Shannon entropy calculation, opcode disassembly, cryptographic constant hunting, hex dump viewing and binary diffing, file signature identification, string obfuscation analysis, DLL dependency tree walking, and safe shellcode pattern triage.
 
 ## Architecture
@@ -122,6 +126,8 @@ Execute the automated test suite via pytest:
 pytest tests/ -v
 ```
 
-## Author
+## Author & Bilingual Summary (نبذة عربية)
 
-Abdelrahman Abouzed (`abdelrahmanabuzed-onepice`)
+Abdelrahman Abouzed — [GitHub `@abdelrahmanabuzed-onepice`](https://github.com/abdelrahmanabuzed-onepice) • [Portfolio Hub (`#reverse-engineering-triage`)](https://abdelrahmanabuzed-onepice.github.io/#reverse-engineering-triage) • [Windows Forensics Toolkit](https://github.com/abdelrahmanabuzed-onepice/windows-forensics-toolkit) • [Blue Team Defense Toolkit](https://github.com/abdelrahmanabuzed-onepice/blue-team-defense-toolkit).
+
+**بالعربية:** أدوات الفحص الساكن والهندسة العكسية للملفات التنفيذية (تحليل رؤوس PE وIAT وحساب الإنتروبيا وكشف التعبئة والتشفير وتفكيك الأوامر) مع تعقيم النصوص والروابط.

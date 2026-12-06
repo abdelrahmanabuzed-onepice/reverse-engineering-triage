@@ -20,6 +20,7 @@ KNOWN_WINDOWS_SYSTEM_DLLS = {
 
 def get_pe_direct_imports(pe_path: Path) -> List[str]:
     """Extract list of imported DLL names from a PE binary."""
+    pe = None
     try:
         import pefile
         pe = pefile.PE(str(pe_path), fast_load=True)
@@ -32,6 +33,12 @@ def get_pe_direct_imports(pe_path: Path) -> List[str]:
         return imports
     except Exception:
         return []
+    finally:
+        if pe is not None:
+            try:
+                pe.close()
+            except Exception:
+                pass
 
 
 def resolve_dll_path(dll_name: str, app_dir: Path) -> Optional[Path]:

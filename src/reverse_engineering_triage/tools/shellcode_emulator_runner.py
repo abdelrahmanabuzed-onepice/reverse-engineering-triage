@@ -33,8 +33,8 @@ def analyze_shellcode_bytes(data: bytes) -> Dict[str, Any]:
     null_offsets = [i for i, b in enumerate(data) if b == 0x00]
     has_nulls = len(null_offsets) > 0
 
-    # 2. NOP sled detection (0x90)
-    nop_matches = re.finditer(rb"\x90{3,}", data)
+    # 2. NOP sled detection (0x90, 4+ contiguous bytes)
+    nop_matches = re.finditer(rb"\x90{4,}", data)
     nop_sleds = [(m.start(), m.end() - m.start()) for m in nop_matches]
     longest_nop = max((length for _, length in nop_sleds), default=0)
 

@@ -59,6 +59,42 @@ CRYPTO_SIGNATURES = [
         "pattern": struct.pack("<I", 0xEDB88320),
         "description": "Standard Ethernet / ZIP reversed CRC-32 polynomial constant.",
     },
+    {
+        "name": "ChaCha20 / Salsa20 128-bit Constant",
+        "algorithm": "ChaCha20 / Salsa20",
+        "pattern": b"expand 16-byte k",
+        "description": "128-bit key expansion sigma/tau constant for ChaCha20/Salsa20.",
+    },
+    {
+        "name": "TEA / XTEA Golden Ratio Delta (LE)",
+        "algorithm": "TEA / XTEA",
+        "pattern": struct.pack("<I", 0x9E3779B9),
+        "description": "Little-endian 32-bit key schedule delta 0x9E3779B9 for TEA/XTEA.",
+    },
+    {
+        "name": "TEA / XTEA Golden Ratio Delta (BE)",
+        "algorithm": "TEA / XTEA",
+        "pattern": struct.pack(">I", 0x9E3779B9),
+        "description": "Big-endian 32-bit key schedule delta 0x9E3779B9 for TEA/XTEA.",
+    },
+    {
+        "name": "SHA-1 Initial State Vector (LE)",
+        "algorithm": "SHA-1",
+        "pattern": struct.pack("<IIIII", 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0),
+        "description": "Little-endian 20-byte initial state vector H0..H4 for SHA-1.",
+    },
+    {
+        "name": "SHA-512 Initial H0 Constant (LE)",
+        "algorithm": "SHA-512",
+        "pattern": struct.pack("<Q", 0x6A09E667F3BCC908),
+        "description": "Little-endian 64-bit initial H0 vector for SHA-512.",
+    },
+    {
+        "name": "SHA-512 Initial H0 Constant (BE)",
+        "algorithm": "SHA-512",
+        "pattern": struct.pack(">Q", 0x6A09E667F3BCC908),
+        "description": "Big-endian 64-bit initial H0 vector for SHA-512.",
+    },
 ]
 
 
