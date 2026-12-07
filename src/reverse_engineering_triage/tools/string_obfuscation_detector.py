@@ -21,11 +21,13 @@ from reverse_engineering_triage.tools._privacy import sanitize_binary_text
 logger = logging.getLogger("re_triage.string_obfuscation")
 
 INTERESTING_KEYWORDS = [
-    b"http://", b"https://", b"cmd.exe", b"powershell",
+    b"http://", b"https://", b"cmd.exe", b"powershell", b"invoke-expression",
     b"kernel32.dll", b"user32.dll", b"ws2_32.dll",
     b"VirtualAlloc", b"CreateProcess", b"RegSetValue",
     b"procdump", b"lsass.exe", b"comsvcs", b"MiniDump",
-    b"sekurlsa", b"AmsiScanBuffer", b"EtwEventWrite",
+    b"sekurlsa", b"mimikatz", b"AmsiScanBuffer", b"EtwEventWrite",
+    b"ntdsutil", b"vssadmin", b"wevtutil",
+    b"WmiPrvSE", b"CommandLineEventConsumer", b"FilterToConsumerBinding",
 ]
 
 

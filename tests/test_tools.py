@@ -459,5 +459,74 @@ def test_privacy_prose_guard_xor_lsass_amsi_and_pe_mitigation_advisories():
     assert "Authenticode Signature" in pe_res["missing_mitigations"]
 
 
+def test_privacy_linux_home_unspecified_ip_short_keys_credential_taxonomy_and_lolbas_keywords(monkeypatch):
+    import sys
+    import types
+    from reverse_engineering_triage.tools._privacy import is_local_ip, is_public_ip, sanitize_binary_text
+    from reverse_engineering_triage.tools.pe_import_export_dumper import (
+        SUSPICIOUS_API_TAXONOMY,
+        execute_pe_import_export_dumper,
+    )
 
+    assert is_local_ip("0.0.0.0") is True
+    assert is_local_ip("::") is True
+    assert is_public_ip("0.0.0.0") is False
+    assert is_public_ip("::") is False
+
+    raw_text = (
+        "bind=http://0.0.0.0:8080/health egress=http://198.51.100.42:9000/c2 "
+        "path=/home/abdelrahman/.ssh/id_rsa refresh_token=rt_secret999 "
+        'secret_key="skey_12345" key1=sk-proj-abc123456789 key2=AIza1234567890abcdef'
+    )
+    cleaned = sanitize_binary_text(raw_text)
+    assert cleaned == sanitize_binary_text(cleaned)
+    assert "http://0.0.0.0:8080/health" in cleaned
+    assert "198.51.100.42" not in cleaned
+    assert "[REDACTED-IP]:9000/c2" in cleaned
+    assert "abdelrahman" not in cleaned
+    assert "/home/[REDACTED-USER]/.ssh/id_rsa" in cleaned
+    assert "rt_secret999" not in cleaned
+    assert "skey_12345" not in cleaned
+    assert "sk-proj-abc123456789" not in cleaned
+    assert "AIza1234567890abcdef" not in cleaned
+
+    assert {"MiniDumpWriteDump", "CredEnumerateW"}.issubset(SUSPICIOUS_API_TAXONOMY["Credential Access"])
+    assert {"AmsiScanBuffer", "EtwEventWrite"}.issubset(SUSPICIOUS_API_TAXONOMY["Defense & Telemetry Tampering"])
+    assert {"VirtualAlloc", "NtProtectVirtualMemory"}.issubset(SUSPICIOUS_API_TAXONOMY["Process Injection"])
+
+    class FakeImport:
+        def __init__(self, name: bytes):
+            self.name = name
+            self.ordinal = 1
+
+    class FakeEntry:
+        def __init__(self, dll: bytes, funcs: list[bytes]):
+            self.dll = dll
+            self.imports = [FakeImport(fn) for fn in funcs]
+
+    class FakePE:
+        def __init__(self, data=None, fast_load=False):
+            self.DIRECTORY_ENTRY_IMPORT = [
+                FakeEntry(b"dbghelp.dll", [b"MiniDumpWriteDump", b"SymInitialize"]),
+                FakeEntry(b"ntdll.dll", [b"NtProtectVirtualMemory", b"EtwEventWrite"]),
+                FakeEntry(b"kernel32.dll", [b"GetSystemInfo"]),
+            ]
+
+        def close(self):
+            return None
+
+    fake_mod = types.SimpleNamespace(PE=FakePE)
+    monkeypatch.setitem(sys.modules, "pefile", fake_mod)
+    filtered = execute_pe_import_export_dumper(data_bytes=b"MZ", filter_suspicious=True)
+    assert filtered["has_suspicious_apis"] is True
+    assert "dbghelp.dll!MiniDumpWriteDump" in filtered["suspicious_apis"]["Credential Access"]
+    assert "ntdll.dll!NtProtectVirtualMemory" in filtered["suspicious_apis"]["Process Injection"]
+    assert "ntdll.dll!EtwEventWrite" in filtered["suspicious_apis"]["Defense & Telemetry Tampering"]
+    assert "kernel32.dll" not in filtered["imports"]
+    assert filtered["imports"]["dbghelp.dll"] == ["MiniDumpWriteDump"]
+
+    xor_payload = bytes(b ^ 0x33 for b in b"wevtutil cl Security ntdsutil vssadmin CommandLineEventConsumer")
+    obf = execute_string_obfuscation_detector(data_bytes=xor_payload)
+    hits = {h["keyword"] for h in obf["xor_obfuscated_matches"]}
+    assert {"wevtutil", "ntdsutil", "vssadmin", "CommandLineEventConsumer"}.issubset(hits)
 

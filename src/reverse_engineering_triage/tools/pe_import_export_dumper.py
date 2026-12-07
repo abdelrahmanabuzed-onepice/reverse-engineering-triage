@@ -16,9 +16,11 @@ from reverse_engineering_triage.tools._privacy import sanitize_binary_text
 
 SUSPICIOUS_API_TAXONOMY = {
     "Process Injection": {
-        "VirtualAllocEx", "VirtualProtect", "VirtualProtectEx", "WriteProcessMemory",
-        "CreateRemoteThread", "QueueUserAPC", "SetThreadContext", "NtWriteVirtualMemory",
-        "NtAllocateVirtualMemory", "RtlCreateUserThread", "OpenProcess",
+        "VirtualAlloc", "VirtualAllocEx", "VirtualProtect", "VirtualProtectEx",
+        "WriteProcessMemory", "CreateRemoteThread", "QueueUserAPC", "SetThreadContext",
+        "SuspendThread", "ResumeThread", "NtWriteVirtualMemory",
+        "NtAllocateVirtualMemory", "NtProtectVirtualMemory", "NtMapViewOfSection",
+        "RtlCreateUserThread", "OpenProcess",
     },
     "Dynamic Resolution": {
         "GetProcAddress", "LoadLibraryA", "LoadLibraryW", "LoadLibraryExA",
@@ -40,6 +42,13 @@ SUSPICIOUS_API_TAXONOMY = {
     "System Hooking": {
         "SetWindowsHookExA", "SetWindowsHookExW", "GetAsyncKeyState",
         "GetKeyState", "RegisterHotKey",
+    },
+    "Credential Access": {
+        "MiniDumpWriteDump", "LsaEnumerateLogonSessions", "SamIConnect",
+        "CredEnumerateA", "CredEnumerateW", "VaultEnumerateItems", "CryptUnprotectData",
+    },
+    "Defense & Telemetry Tampering": {
+        "AmsiScanBuffer", "AmsiInitialize", "EtwEventWrite", "NtTraceEvent",
     },
 }
 
@@ -122,9 +131,8 @@ def execute_pe_import_export_dumper(
 ) -> Dict[str, Any]:
     """Execute import/export table extraction and suspicious API triage."""
     if data_bytes is not None:
-        return dump_pe_tables(data_bytes)
-
-    if not file_path:
+        res = dump_pe_tables(data_bytes)
+    elif not file_path:
         return {
             "dll_count": 0,
             "total_imports": 0,
@@ -135,14 +143,14 @@ def execute_pe_import_export_dumper(
             "has_suspicious_apis": False,
             "note": "No PE file supplied. Pass --file to inspect imports and exports.",
         }
+    else:
+        p = Path(file_path)
+        if not p.is_file():
+            raise FileNotFoundError(f"File not found: {file_path}")
 
-    p = Path(file_path)
-    if not p.is_file():
-        raise FileNotFoundError(f"File not found: {file_path}")
-
-    raw = p.read_bytes()
-    res = dump_pe_tables(raw)
-    res["file_name"] = p.name
+        raw = p.read_bytes()
+        res = dump_pe_tables(raw)
+        res["file_name"] = p.name
 
     if filter_suspicious:
         # Return only suspicious APIs and corresponding DLLs
