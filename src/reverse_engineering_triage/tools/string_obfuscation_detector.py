@@ -28,6 +28,7 @@ INTERESTING_KEYWORDS = [
     b"sekurlsa", b"mimikatz", b"AmsiScanBuffer", b"EtwEventWrite",
     b"ntdsutil", b"vssadmin", b"wevtutil",
     b"WmiPrvSE", b"CommandLineEventConsumer", b"FilterToConsumerBinding",
+    b"FromBase64String", b"DownloadString", b"Reflection.Assembly",
 ]
 
 
@@ -93,10 +94,11 @@ def _try_decode_candidate(tok: str) -> Optional[Dict[str, Any]]:
     if parsed is None:
         return None
     text_val, enc_label = parsed
+    safe_preview = sanitize_binary_text(text_val)
     return {
         "raw_encoded": tok,
         "encoding": enc_label,
-        "decoded_preview": sanitize_binary_text(text_val[:100]),
+        "decoded_preview": safe_preview[:120],
         "decoded_bytes": decoded_len,
     }
 
@@ -136,9 +138,10 @@ def detect_hex_payloads(strings: List[str]) -> List[Dict[str, Any]]:
                 printable = sum(1 for b in raw if 32 <= b <= 126 or b in (9, 10, 13))
                 if raw and (printable / len(raw)) >= 0.85:
                     seen.add(tok)
+                    safe_hex_preview = sanitize_binary_text(raw.decode("latin-1", errors="replace"))
                     hits.append({
                         "raw_hex": tok[:64],
-                        "decoded_preview": sanitize_binary_text(raw.decode("latin-1", errors="replace")[:100]),
+                        "decoded_preview": safe_hex_preview[:120],
                         "decoded_bytes": len(raw),
                     })
             except ValueError:

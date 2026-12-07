@@ -44,7 +44,7 @@ _CLI_SECRET_RE = re.compile(
     r"--?(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|token|password|passwd|pwd|pass|secret)\s*(?:=|\s+)\s*[\"']?"
     r"|\b(?:x[-_]goog[-_]api[-_]key|x[-_]api[-_]key|api[-_]?key|apikey|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret[_-]?key|token|password|passwd|pwd|pass|secret)[\"']?\s*[:=]\s*[\"']?"
     r")"
-    r"(?!\[REDACTED\b)([^\s'\",;]+)",
+    r"(?!\[REDACTED\b)([^\s'\",;\]]+)",
     re.IGNORECASE,
 )
 _TOKEN_PREFIX_RE = re.compile(
@@ -54,22 +54,22 @@ _TOKEN_PREFIX_RE = re.compile(
     r"|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{12,}"
     r"|AIza[0-9A-Za-z_-]{16,}"
     r"|AKIA[0-9A-Z]{16}"
-    r"|SG\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}"
+    r"|SG\.[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]{4,})?"
     r"|xox[baprs]-[A-Za-z0-9-]{12,}"
     r"|gsk_[A-Za-z0-9_-]{12,}"
     r"|pplx-[A-Za-z0-9_-]{12,}"
     r"|nvapi-[A-Za-z0-9_-]{12,}"
-    r"|hf_[A-Za-z0-9]{12,}"
+    r"|hf_[A-Za-z0-9_-]{12,}"
     r"|csk-[A-Za-z0-9_-]{12,}"
-    r"|AQ\.[A-Za-z0-9_-]{16,}"
+    r"|AQ\.[A-Za-z0-9_-]{12,}"
     r")"
 )
 _WIN_USER_PATH_RE = re.compile(
-    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!Public(?:[\\/]|$)|Default(?:[\\/]|$)|All Users(?:[\\/]|$)|\[REDACTED-USER\])([^\\/:*?\"<>|\r\n]+)",
+    r"([A-Za-z]:[\\/]+Users[\\/]+)(?!Public(?:[\\/;]|$)|Default(?:\s+User)?(?:[\\/;]|$)|All Users(?:[\\/;]|$)|<USER>(?:[\\/;]|$)|\[REDACTED-USER\])([^\\/:*?\"<>|\r\n';]+)",
     re.IGNORECASE,
 )
 _LINUX_HOME_PATH_RE = re.compile(
-    r"(/home/)(?!\[REDACTED-USER\])([^/\s:'\"<>]+)",
+    r"(/home/)(?!(?:<USER>|linuxbrew|\[REDACTED-USER\])(?:/|;|>|$))([^/\s\\:'\"<>|;\r\n]+)",
     re.IGNORECASE,
 )
 

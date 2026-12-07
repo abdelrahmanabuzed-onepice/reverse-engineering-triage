@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import re
 import sys
@@ -74,7 +75,18 @@ def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
     is_dll = bool(characteristics & 0x2000)
     is_exe = bool(characteristics & 0x0002)
 
-    timestamp_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(timedatestamp))
+    try:
+        timestamp_str = datetime.fromtimestamp(timedatestamp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (OverflowError, OSError, ValueError):
+        timestamp_str = "Invalid / Out-of-Range"
+
+    now_ts = int(time.time())
+    if timedatestamp == 0:
+        timestamp_anomaly = "zero_epoch_wiped"
+    elif timedatestamp > now_ts + 86400:
+        timestamp_anomaly = "implausible_future"
+    else:
+        timestamp_anomaly = None
 
     # Parse Optional Header if present
     opt_offset = coff_offset + 20
@@ -151,6 +163,7 @@ def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
         "sections_count": num_sections,
         "compile_timestamp": timedatestamp,
         "compile_time_utc": timestamp_str,
+        "timestamp_anomaly": timestamp_anomaly,
         "is_dll": is_dll,
         "is_executable": is_exe,
         "optional_header_magic": opt_magic_desc,
@@ -225,7 +238,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Entry Point: {res['entry_point_rva']}")
         print(f"ASLR: {res['aslr_support']} | DEP: {res['dep_support']}")
     except Exception as exc:
-        print(f"Inspection error: {exc}")
+        print(f"Inspection error: {sanitize_binary_text(str(exc))}")
     return 0
 
 

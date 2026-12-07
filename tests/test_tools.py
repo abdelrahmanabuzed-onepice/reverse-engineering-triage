@@ -530,3 +530,57 @@ def test_privacy_linux_home_unspecified_ip_short_keys_credential_taxonomy_and_lo
     hits = {h["keyword"] for h in obf["xor_obfuscated_matches"]}
     assert {"wevtutil", "ntdsutil", "vssadmin", "CommandLineEventConsumer"}.issubset(hits)
 
+
+def test_pe_timestamp_anomalies_b64_boundary_secret_scrub_and_taxonomy_updates():
+    import base64
+    from reverse_engineering_triage.tools._privacy import sanitize_binary_text
+    from reverse_engineering_triage.tools.pe_import_export_dumper import SUSPICIOUS_API_TAXONOMY
+
+    # 1. Privacy regex parity: 12-char AQ./SG./hf_, ';' delimiters, and idempotent CLI flags
+    sample = (
+        "--api-key cliSecret99 AQ.Abcdef123456 SG.Abcdef123456 hf_ab-cd_123456 "
+        r"win=C:\Users\Abdelrahman;ok nix=/home/abdelrahman;ok Token bucket ok"
+    )
+    once = sanitize_binary_text(raw := sample)
+    assert once == sanitize_binary_text(once)
+    for leaked in ("cliSecret99", "AQ.Abcdef123456", "SG.Abcdef123456", "hf_ab-cd_123456", "Abdelrahman", "abdelrahman"):
+        assert leaked not in once
+    assert "--api-key [REDACTED-SECRET]" in once
+    assert r"C:\Users\[REDACTED-USER];ok" in once
+    assert "/home/[REDACTED-USER];ok" in once
+    assert "Token bucket ok" in once
+
+    # 2. PE compile timestamp anomaly detection (zero wiped + 0xFFFFFFFF implausible future)
+    zero_pe = bytearray(create_synthetic_pe_bytes())
+    struct.pack_into("<I", zero_pe, 64 + 8, 0)
+    assert execute_pe_header_inspector(data_bytes=bytes(zero_pe))["timestamp_anomaly"] == "zero_epoch_wiped"
+
+    future_pe = bytearray(create_synthetic_pe_bytes())
+    struct.pack_into("<I", future_pe, 64 + 8, 0xFFFFFFFF)
+    future_res = execute_pe_header_inspector(data_bytes=bytes(future_pe))
+    assert future_res["timestamp_anomaly"] == "implausible_future"
+    assert "2106" in future_res["compile_time_utc"]
+
+    # 3. Base64 decoded_preview must scrub tokens that straddle char 100 BEFORE slicing
+    long_secret_cmd = ("A" * 93) + " AQ.Abcdef1234567890"
+    b64_blob = base64.b64encode(long_secret_cmd.encode("ascii"))
+    res_b64 = execute_string_obfuscation_detector(data_bytes=b64_blob)
+    assert res_b64["base64_candidates_count"] == 1
+    assert "AQ.Abcdef1234567890" not in res_b64["base64_candidates"][0]["decoded_preview"]
+    assert "[REDACTED-SECRET]" in res_b64["base64_candidates"][0]["decoded_preview"]
+
+    # 4. New XOR loader keywords & expanded PE API taxonomy & scrubbed missing file path
+    xor_loader = bytes(b ^ 0x22 for b in b"FromBase64String DownloadString")
+    loader_res = execute_string_obfuscation_detector(data_bytes=xor_loader)
+    assert {"FromBase64String", "DownloadString"}.issubset(
+        {h["keyword"] for h in loader_res["xor_obfuscated_matches"]}
+    )
+    assert "SetUnhandledExceptionFilter" in SUSPICIOUS_API_TAXONOMY["Anti-Analysis & Debugging"]
+    assert "WinHttpConnect" in SUSPICIOUS_API_TAXONOMY["Egress & Networking"]
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        execute_pe_import_export_dumper(file_path=r"C:\Users\Abdelrahman\nonexistent.exe")
+    assert "Abdelrahman" not in str(exc_info.value)
+    assert "[REDACTED-USER]" in str(exc_info.value)
+
+

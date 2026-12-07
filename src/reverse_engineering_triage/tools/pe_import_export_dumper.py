@@ -33,11 +33,12 @@ SUSPICIOUS_API_TAXONOMY = {
     "Anti-Analysis & Debugging": {
         "IsDebuggerPresent", "CheckRemoteDebuggerPresent", "OutputDebugStringA",
         "NtQueryInformationProcess", "CreateToolhelp32Snapshot", "FindWindowA", "FindWindowW",
+        "IsProcessorFeaturePresent", "SetUnhandledExceptionFilter",
     },
     "Egress & Networking": {
         "InternetOpenA", "InternetOpenW", "InternetConnectA", "WinHttpOpen",
-        "WinHttpSendRequest", "URLDownloadToFileA", "URLDownloadToFileW",
-        "WSAStartup", "connect", "send", "recv",
+        "WinHttpConnect", "WinHttpSendRequest", "HttpOpenRequestA", "HttpOpenRequestW",
+        "URLDownloadToFileA", "URLDownloadToFileW", "WSAStartup", "connect", "send", "recv",
     },
     "System Hooking": {
         "SetWindowsHookExA", "SetWindowsHookExW", "GetAsyncKeyState",
@@ -146,7 +147,7 @@ def execute_pe_import_export_dumper(
     else:
         p = Path(file_path)
         if not p.is_file():
-            raise FileNotFoundError(f"File not found: {file_path}")
+            raise FileNotFoundError(f"File not found: {sanitize_binary_text(str(file_path))}")
 
         raw = p.read_bytes()
         res = dump_pe_tables(raw)
