@@ -9,6 +9,11 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
+from reverse_engineering_triage.tools._privacy import (
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+)
+
 SIGNATURE_DATABASE = [
     # Executables & Binaries
     {
@@ -183,10 +188,9 @@ def execute_file_magic_signature_identifier(
                 "category": "Unknown",
                 "note": "No file supplied. Pass --file to inspect header.",
             }
-        p = Path(file_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"File not found: {file_path}")
-        data_bytes = p.read_bytes()
+        _, data_bytes = read_safe_binary_bytes(file_path, label="file")
+    elif not isinstance(data_bytes, (bytes, bytearray)):
+        raise ValueError("data_bytes must be raw bytes.")
 
     header_bytes = data_bytes[:64]
     match = identify_buffer_signature(header_bytes)
@@ -228,7 +232,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_file_magic_signature_identifier(file_path=args.file)
+    try:
+        res = execute_file_magic_signature_identifier(file_path=args.file)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     if not args.file and "note" in res:
         print(res["note"])
         return 0

@@ -15,7 +15,13 @@ from pathlib import Path
 from collections import Counter
 from typing import Dict, Any, Optional, List, Tuple
 
+from reverse_engineering_triage.tools._privacy import (
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+)
+
 logger = logging.getLogger("re_triage.entropy_packer")
+_MAX_PE_SECTIONS = 96
 
 PACKER_SIGNATURES = {
     "UPX": [b"UPX0", b"UPX1", b"UPX2", b"UPX!"],
@@ -32,6 +38,9 @@ PACKER_SIGNATURES = {
     "NSIS": [b"NullsoftInst"],
     "InnoSetup": [b"Inno Setup Setup Data"],
     "Py2Exe": [b"PY2EXE_VERBOSE"],
+    "ASProtect": [b".adata", b"ASProtect"],
+    "Obsidium": [b".obsidiu"],
+    "MEW": [b"MEW\x00", b".MEW"],
 }
 
 
@@ -70,8 +79,9 @@ def extract_pe_sections(raw_bytes: bytes) -> List[Dict[str, Any]]:
 
         section_headers_start = coff_offset + 20 + size_opt_hdr
         sections = []
+        max_possible = min(num_sections, _MAX_PE_SECTIONS, max(0, (len(raw_bytes) - section_headers_start) // 40))
 
-        for i in range(num_sections):
+        for i in range(max_possible):
             sec_offset = section_headers_start + (i * 40)
             if sec_offset + 40 > len(raw_bytes):
                 break
@@ -80,7 +90,7 @@ def extract_pe_sections(raw_bytes: bytes) -> List[Dict[str, Any]]:
             name = name_raw.split(b"\x00")[0].decode("latin-1", errors="replace")
             vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", raw_bytes, sec_offset + 8)
 
-            sec_data = raw_bytes[raw_ptr:raw_ptr + raw_size]
+            sec_data = raw_bytes[raw_ptr:raw_ptr + raw_size] if raw_size > 0 and raw_ptr < len(raw_bytes) else b""
             sec_entropy = calculate_shannon_entropy(sec_data)
 
             sections.append({
@@ -114,8 +124,9 @@ def inspect_pe_overlay(raw_bytes: bytes, threshold: float = 7.0) -> Dict[str, An
         coff_offset = e_lfanew + 4
         _, num_sections, _, _, _, size_opt_hdr, _ = struct.unpack_from("<HHIIIHH", raw_bytes, coff_offset)
         section_headers_start = coff_offset + 20 + size_opt_hdr
-        mapped_end = section_headers_start + (num_sections * 40)
-        for i in range(num_sections):
+        max_possible = min(num_sections, _MAX_PE_SECTIONS, max(0, (len(raw_bytes) - section_headers_start) // 40))
+        mapped_end = section_headers_start + (max_possible * 40)
+        for i in range(max_possible):
             sec_offset = section_headers_start + (i * 40)
             if sec_offset + 40 > len(raw_bytes):
                 break
@@ -143,6 +154,8 @@ def execute_binary_entropy_packer_detector(
     threshold: float = 7.0
 ) -> Dict[str, Any]:
     """Analyze binary entropy and identify known packer footprints."""
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not math.isfinite(threshold) or threshold < 0.0 or threshold > 8.0:
+        raise ValueError("threshold must be a finite number between 0.0 and 8.0.")
     if data_bytes is None:
         if not file_path:
             return {
@@ -153,10 +166,9 @@ def execute_binary_entropy_packer_detector(
                 "sections": [],
                 "note": "No file supplied. Pass --file to inspect binary.",
             }
-        p = Path(file_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"File not found: {file_path}")
-        data_bytes = p.read_bytes()
+        _, data_bytes = read_safe_binary_bytes(file_path, label="file")
+    elif not isinstance(data_bytes, (bytes, bytearray)):
+        raise ValueError("data_bytes must be raw bytes.")
 
     overall_entropy = calculate_shannon_entropy(data_bytes)
     sections = extract_pe_sections(data_bytes)
@@ -214,7 +226,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_binary_entropy_packer_detector(file_path=args.file, threshold=args.threshold)
+    try:
+        res = execute_binary_entropy_packer_detector(file_path=args.file, threshold=args.threshold)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     if not args.file and "note" in res:
         print(res["note"])
         return 0

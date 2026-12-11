@@ -10,6 +10,11 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
+from reverse_engineering_triage.tools._privacy import (
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+)
+
 
 def analyze_shellcode_bytes(data: bytes) -> Dict[str, Any]:
     """Execute static structural inspection of shellcode byte sequence."""
@@ -112,16 +117,18 @@ def execute_shellcode_emulator_runner(
     data_bytes: Optional[bytes] = None
 ) -> Dict[str, Any]:
     """Execute safe static byte pattern triage on candidate shellcode."""
-    if hex_string:
+    if hex_string is not None and hex_string != "":
+        if not isinstance(hex_string, str):
+            raise ValueError("hex_string must be a hex-encoded string.")
         clean_hex = hex_string.replace(" ", "").replace("\n", "").replace("\\x", "")
         data_bytes = bytes.fromhex(clean_hex)
-    elif file_path:
-        p = Path(file_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"File not found: {file_path}")
-        data_bytes = p.read_bytes()
-
-    if data_bytes is None:
+    elif file_path is not None and file_path != "":
+        _, data_bytes = read_safe_binary_bytes(file_path, label="file")
+    elif data_bytes is not None:
+        if not isinstance(data_bytes, (bytes, bytearray)):
+            raise ValueError("data_bytes must be raw bytes.")
+        data_bytes = bytes(data_bytes)
+    else:
         # Default sample buffer with Get-PC sequence: call $+5; pop eax; nop nop
         data_bytes = bytes.fromhex("e800000000589090909031c0c3")
 
@@ -142,7 +149,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_shellcode_emulator_runner(hex_string=args.hex, file_path=args.file)
+    try:
+        res = execute_shellcode_emulator_runner(hex_string=args.hex, file_path=args.file)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     print(f"Total Bytes: {res['total_bytes']}")
     print(f"Verdict: {res['triage_verdict']}")
     print(f"Null Bytes: {res['null_byte_count']} (Null-Free: {not res['has_null_bytes']})")

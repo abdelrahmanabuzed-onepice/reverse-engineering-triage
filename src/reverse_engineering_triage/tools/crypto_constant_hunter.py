@@ -10,6 +10,11 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
+from reverse_engineering_triage.tools._privacy import (
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+)
+
 CRYPTO_SIGNATURES = [
     {
         "name": "AES Forward S-Box",
@@ -134,10 +139,9 @@ def execute_crypto_constant_hunter(
                 "matches": [],
                 "note": "No file supplied. Pass --file to scan for crypto artifacts.",
             }
-        p = Path(file_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"File not found: {file_path}")
-        data_bytes = p.read_bytes()
+        _, data_bytes = read_safe_binary_bytes(file_path, label="file")
+    elif not isinstance(data_bytes, (bytes, bytearray)):
+        raise ValueError("data_bytes must be raw bytes.")
 
     matches = scan_bytes_for_crypto(data_bytes)
     algorithms = sorted(list({m["algorithm"] for m in matches}))
@@ -163,7 +167,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_crypto_constant_hunter(file_path=args.file)
+    try:
+        res = execute_crypto_constant_hunter(file_path=args.file)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     if not args.file and "note" in res:
         print(res["note"])
         return 0

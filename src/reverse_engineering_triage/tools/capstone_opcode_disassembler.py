@@ -10,6 +10,11 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
+from reverse_engineering_triage.tools._privacy import (
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+)
+
 try:
     import capstone
     CAPSTONE_AVAILABLE = True
@@ -108,23 +113,28 @@ def execute_capstone_opcode_disassembler(
     base_addr: int = 0x1000
 ) -> Dict[str, Any]:
     """Disassemble opcode stream into formatted instruction listings."""
+    if isinstance(base_addr, bool) or not isinstance(base_addr, int) or base_addr < 0:
+        raise ValueError("base_addr must be a non-negative integer.")
+    if not isinstance(arch, str) or arch.lower() not in ("x64", "x86_64", "amd64", "x86", "i386", "x86_32"):
+        raise ValueError(f"Unsupported architecture {arch!r}; choose 'x64' or 'x86'.")
     raw: bytes = b""
 
-    if hex_string:
+    if hex_string is not None and hex_string != "":
+        if not isinstance(hex_string, str):
+            raise ValueError("hex_string must be a hex-encoded string.")
         clean_hex = hex_string.replace(" ", "").replace("\n", "").replace("\\x", "")
         raw = bytes.fromhex(clean_hex)
     elif code_bytes is not None:
-        raw = code_bytes
+        if not isinstance(code_bytes, (bytes, bytearray)):
+            raise ValueError("code_bytes must be bytes.")
+        raw = bytes(code_bytes)
     elif file_path:
-        p = Path(file_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"Binary file not found: {file_path}")
-        raw = p.read_bytes()
+        _, raw = read_safe_binary_bytes(file_path, label="binary file")
     else:
         # Default sample opcodes (push rbp; mov rbp, rsp; xor eax, eax; pop rbp; ret)
         raw = bytes.fromhex("554889e531c05dc3")
 
-    is_64 = (arch.lower() in ("x64", "x86_64", "amd64"))
+    is_64 = arch.lower() in ("x64", "x86_64", "amd64")
     instructions = []
     engine = "Pure-Python Fallback"
 
@@ -171,12 +181,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_capstone_opcode_disassembler(
-        hex_string=args.hex,
-        file_path=args.file,
-        arch=args.arch,
-        base_addr=args.base_addr
-    )
+    try:
+        res = execute_capstone_opcode_disassembler(
+            hex_string=args.hex,
+            file_path=args.file,
+            arch=args.arch,
+            base_addr=args.base_addr
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     print(f"Disassembly Engine: {res['engine']} ({res['arch']})")
     print(f"Total Bytes: {res['total_bytes']} | Instructions: {res['instruction_count']}")
     for ins in res["instructions"][:30]:

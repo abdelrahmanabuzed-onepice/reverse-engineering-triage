@@ -10,6 +10,12 @@ from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
 
+from reverse_engineering_triage.tools._privacy import (
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+)
+
+
 def format_hex_line(offset: int, chunk: bytes, width: int = 16) -> str:
     """Format single line of hex dump with offset and ASCII sidebar."""
     hex_parts = [f"{b:02x}" for b in chunk]
@@ -30,6 +36,8 @@ def dump_hex_view(data: bytes, base_offset: int = 0, length: int = 256) -> List[
 
 def diff_binary_streams(data_a: bytes, data_b: bytes, max_diffs: int = 100) -> Dict[str, Any]:
     """Perform byte-level comparison between two binary streams."""
+    if isinstance(max_diffs, bool) or not isinstance(max_diffs, int) or max_diffs < 0:
+        raise ValueError("max_diffs must be a non-negative integer.")
     len_a = len(data_a)
     len_b = len(data_b)
     common_len = min(len_a, len_b)
@@ -72,12 +80,16 @@ def execute_hex_viewer_differ(
     length: int = 256
 ) -> Dict[str, Any]:
     """Execute hex view generation or side-by-side binary diff."""
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("offset must be a non-negative integer.")
+    if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+        raise ValueError("length must be a non-negative integer.")
+
     bytes_a = data_a
+    if bytes_a is not None and not isinstance(bytes_a, (bytes, bytearray)):
+        raise ValueError("data_a must be raw bytes.")
     if bytes_a is None and file_a:
-        pa = Path(file_a)
-        if not pa.is_file():
-            raise FileNotFoundError(f"File A not found: {file_a}")
-        bytes_a = pa.read_bytes()
+        _, bytes_a = read_safe_binary_bytes(file_a, label="File A")
 
     if bytes_a is None:
         bytes_a = b"Network and Reverse Engineering Triage Toolkit - Sample Hex Buffer"
@@ -86,11 +98,10 @@ def execute_hex_viewer_differ(
 
     diff_report = None
     bytes_b = data_b
+    if bytes_b is not None and not isinstance(bytes_b, (bytes, bytearray)):
+        raise ValueError("data_b must be raw bytes.")
     if bytes_b is None and file_b:
-        pb = Path(file_b)
-        if not pb.is_file():
-            raise FileNotFoundError(f"File B not found: {file_b}")
-        bytes_b = pb.read_bytes()
+        _, bytes_b = read_safe_binary_bytes(file_b, label="File B")
 
     if bytes_b is not None:
         diff_report = diff_binary_streams(bytes_a, bytes_b)
@@ -121,12 +132,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_hex_viewer_differ(
-        file_a=args.file,
-        file_b=args.diff_with,
-        offset=args.offset,
-        length=args.length
-    )
+    try:
+        res = execute_hex_viewer_differ(
+            file_a=args.file,
+            file_b=args.diff_with,
+            offset=args.offset,
+            length=args.length
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     if res["mode"] == "diff" and res["diff"]:
         d = res["diff"]
         print(f"Diff Summary: Identical={d['identical']} | Similarity={d['similarity_percentage']}%")

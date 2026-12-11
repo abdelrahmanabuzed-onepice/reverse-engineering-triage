@@ -4,11 +4,20 @@ Recursively maps DLL imports from PE binaries, resolves system versus local
 module paths, and identifies missing or broken dependency links.
 """
 
-import os
-import sys
 import argparse
+import os
+import stat
+import sys
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Set
+
+from reverse_engineering_triage.tools._privacy import (
+    has_symlink_or_reparse_ancestor,
+    is_symlink_or_reparse,
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+    validate_safe_binary_path,
+)
 
 KNOWN_WINDOWS_SYSTEM_DLLS = {
     "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll",
@@ -19,11 +28,12 @@ KNOWN_WINDOWS_SYSTEM_DLLS = {
 
 
 def get_pe_direct_imports(pe_path: Path) -> List[str]:
-    """Extract list of imported DLL names from a PE binary."""
+    """Extract list of imported DLL names from a verified regular PE binary within size bounds."""
     pe = None
     try:
         import pefile
-        pe = pefile.PE(str(pe_path), fast_load=True)
+        _, raw_pe = read_safe_binary_bytes(pe_path, label="PE module")
+        pe = pefile.PE(data=raw_pe, fast_load=True)
         pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
         imports = []
         if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
@@ -41,21 +51,44 @@ def get_pe_direct_imports(pe_path: Path) -> List[str]:
                 pass
 
 
+def _is_safe_regular_dll(candidate: Path) -> bool:
+    if has_symlink_or_reparse_ancestor(candidate):
+        return False
+    try:
+        st = os.lstat(candidate)
+    except OSError:
+        return False
+    st_mode = getattr(st, "st_mode", 0)
+    return not st_mode or stat.S_ISREG(st_mode)
+
+
 def resolve_dll_path(dll_name: str, app_dir: Path) -> Optional[Path]:
-    """Locate DLL path on Windows or local directory."""
+    """Locate regular DLL path in local app dir or Windows system directories (refusing path traversal)."""
+    if (
+        not isinstance(dll_name, str)
+        or not dll_name.strip()
+        or dll_name.strip() != dll_name
+        or dll_name.endswith(".")
+        or "/" in dll_name
+        or "\\" in dll_name
+        or ":" in dll_name
+        or ".." in dll_name
+        or "\x00" in dll_name
+    ):
+        return None
     # 1. Local directory
     local_candidate = app_dir / dll_name
-    if local_candidate.is_file():
+    if _is_safe_regular_dll(local_candidate):
         return local_candidate
 
     # 2. System32 / SysWOW64
     win_dir = os.environ.get("SystemRoot", "C:\\Windows")
     system32 = Path(win_dir) / "System32" / dll_name
-    if system32.is_file():
+    if _is_safe_regular_dll(system32):
         return system32
 
     syswow64 = Path(win_dir) / "SysWOW64" / dll_name
-    if syswow64.is_file():
+    if _is_safe_regular_dll(syswow64):
         return syswow64
 
     return None
@@ -77,7 +110,7 @@ def walk_dependency_tree(
     is_system = dll_name in KNOWN_WINDOWS_SYSTEM_DLLS
     node: Dict[str, Any] = {
         "name": dll_name,
-        "path": str(root_path),
+        "path": sanitize_binary_text(str(root_path)),
         "is_system_dll": is_system,
         "exists": root_path.is_file(),
         "depth": current_depth,
@@ -104,7 +137,7 @@ def walk_dependency_tree(
             else:
                 node["children"].append({
                     "name": dep_name,
-                    "path": str(dep_path),
+                    "path": sanitize_binary_text(str(dep_path)),
                     "is_system_dll": dep_name in KNOWN_WINDOWS_SYSTEM_DLLS,
                     "exists": True,
                     "depth": current_depth + 1,
@@ -128,6 +161,8 @@ def execute_dll_dependency_walker(
     max_depth: int = 2
 ) -> Dict[str, Any]:
     """Walk and report PE binary dynamic link dependencies."""
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0 or max_depth > 32:
+        raise ValueError("max_depth must be an integer between 0 and 32.")
     if not file_path:
         return {
             "root_file": None,
@@ -139,10 +174,7 @@ def execute_dll_dependency_walker(
             "note": "No executable or DLL supplied. Pass --file to inspect.",
         }
 
-    p = Path(file_path).resolve()
-    if not p.is_file():
-        raise FileNotFoundError(f"Target binary file not found: {file_path}")
-
+    p = validate_safe_binary_path(file_path, label="binary file").resolve()
     tree = walk_dependency_tree(p, max_depth=max_depth)
 
     # Collect flat summaries
@@ -167,7 +199,7 @@ def execute_dll_dependency_walker(
     collect(tree)
 
     return {
-        "root_file": str(p),
+        "root_file": sanitize_binary_text(str(p)),
         "total_dependencies": len(system_dlls) + len(custom_dlls) + len(missing),
         "missing_dependencies": missing,
         "system_dlls": sorted(system_dlls),
@@ -190,7 +222,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_dll_dependency_walker(file_path=args.file, max_depth=args.max_depth)
+    try:
+        res = execute_dll_dependency_walker(file_path=args.file, max_depth=args.max_depth)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     if not args.file and "note" in res:
         print(res["note"])
         return 0

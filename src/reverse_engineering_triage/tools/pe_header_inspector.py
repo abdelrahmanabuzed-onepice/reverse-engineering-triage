@@ -12,7 +12,10 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
-from reverse_engineering_triage.tools._privacy import sanitize_binary_text
+from reverse_engineering_triage.tools._privacy import (
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+)
 
 MACHINE_TYPES = {
     0x014C: "Intel 386 (x86)",
@@ -102,6 +105,8 @@ def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
     cfg_enabled = False
     no_seh = False
     has_authenticode_dir = False
+    has_tls_directory = False
+    has_clr_header = False
 
     if size_opt_hdr >= 28 and opt_offset + size_opt_hdr <= len(raw_bytes):
         opt_magic = struct.unpack_from("<H", raw_bytes, opt_offset)[0]
@@ -129,14 +134,33 @@ def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
                 if num_rvas > 4:
                     sec_va, sec_sz = struct.unpack_from("<II", raw_bytes, opt_offset + dd_rel + 32)
                     has_authenticode_dir = sec_va > 0 and sec_sz > 0
+                tls_entry_end_rel = dd_rel + (9 * 8) + 8
+                if num_rvas > 9 and size_opt_hdr >= tls_entry_end_rel:
+                    tls_va, tls_sz = struct.unpack_from("<II", raw_bytes, opt_offset + dd_rel + 72)
+                    has_tls_directory = tls_va > 0 and tls_sz > 0
+                clr_entry_end_rel = dd_rel + (14 * 8) + 8
+                if num_rvas > 14 and size_opt_hdr >= clr_entry_end_rel:
+                    clr_va, clr_sz = struct.unpack_from("<II", raw_bytes, opt_offset + dd_rel + 112)
+                    has_clr_header = clr_va > 0 and clr_sz > 0
 
     section_headers_start = opt_offset + size_opt_hdr
-    mapped_end = section_headers_start + (num_sections * 40)
-    for idx in range(num_sections):
+    max_possible = min(num_sections, 96, max(0, (len(raw_bytes) - section_headers_start) // 40))
+    mapped_end = section_headers_start + (max_possible * 40)
+    rwx_sections: List[str] = []
+    entrypoint_in_rwx_section = False
+    for idx in range(max_possible):
         sec_off = section_headers_start + (idx * 40)
         if sec_off + 40 > len(raw_bytes):
             break
-        _, _, raw_size, raw_ptr = struct.unpack_from("<IIII", raw_bytes, sec_off + 8)
+        raw_name = raw_bytes[sec_off:sec_off + 8].split(b"\x00", 1)[0]
+        sec_name = raw_name.decode("ascii", errors="replace") or f"section_{idx}"
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", raw_bytes, sec_off + 8)
+        sec_chars = struct.unpack_from("<I", raw_bytes, sec_off + 36)[0]
+        if (sec_chars & 0x20000000) and (sec_chars & 0x80000000):
+            rwx_sections.append(sanitize_binary_text(sec_name))
+            sec_span = max(vsize, raw_size)
+            if entry_point is not None and sec_span > 0 and vaddr <= entry_point < (vaddr + sec_span):
+                entrypoint_in_rwx_section = True
         if raw_size > 0 and raw_ptr + raw_size <= len(raw_bytes):
             mapped_end = max(mapped_end, raw_ptr + raw_size)
     overlay_bytes = max(0, len(raw_bytes) - mapped_end) if mapped_end <= len(raw_bytes) else 0
@@ -177,6 +201,11 @@ def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
         "cfg_support": cfg_enabled,
         "no_seh": no_seh,
         "has_authenticode_dir": has_authenticode_dir,
+        "has_tls_directory": has_tls_directory,
+        "has_clr_header": has_clr_header,
+        "has_rwx_section": bool(rwx_sections),
+        "rwx_sections": rwx_sections,
+        "entrypoint_in_rwx_section": entrypoint_in_rwx_section,
         "missing_mitigations": missing_mitigations,
         "overlay_bytes": overlay_bytes,
         "pdb_debug_paths": pdb_paths,
@@ -189,7 +218,9 @@ def execute_pe_header_inspector(
 ) -> Dict[str, Any]:
     """Execute PE header inspection on file path or raw bytes."""
     if data_bytes is not None:
-        return parse_pe_bytes(data_bytes)
+        if not isinstance(data_bytes, (bytes, bytearray)):
+            raise ValueError("data_bytes must be raw bytes.")
+        return parse_pe_bytes(bytes(data_bytes))
 
     if not file_path:
         return {
@@ -200,13 +231,9 @@ def execute_pe_header_inspector(
             "note": "No PE binary file specified. Provide --file path to inspect.",
         }
 
-    p = Path(file_path)
-    if not p.is_file():
-        raise FileNotFoundError(f"Target binary file not found: {file_path}")
-
-    raw = p.read_bytes()
+    p, raw = read_safe_binary_bytes(file_path, label="binary file")
     res = parse_pe_bytes(raw)
-    res["file_name"] = p.name
+    res["file_name"] = sanitize_binary_text(p.name)
     res["file_size_bytes"] = len(raw)
     return res
 
@@ -238,7 +265,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Entry Point: {res['entry_point_rva']}")
         print(f"ASLR: {res['aslr_support']} | DEP: {res['dep_support']}")
     except Exception as exc:
-        print(f"Inspection error: {sanitize_binary_text(str(exc))}")
+        print(f"Inspection error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     return 0
 
 

@@ -16,7 +16,10 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
-from reverse_engineering_triage.tools._privacy import sanitize_binary_text
+from reverse_engineering_triage.tools._privacy import (
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+)
 
 logger = logging.getLogger("re_triage.string_obfuscation")
 
@@ -26,16 +29,27 @@ INTERESTING_KEYWORDS = [
     b"VirtualAlloc", b"CreateProcess", b"RegSetValue",
     b"procdump", b"lsass.exe", b"comsvcs", b"MiniDump",
     b"sekurlsa", b"mimikatz", b"AmsiScanBuffer", b"EtwEventWrite",
-    b"ntdsutil", b"vssadmin", b"wevtutil",
+    b"ntdsutil", b"vssadmin", b"wevtutil", b"wbadmin", b"bcdedit",
+    b"Set-MpPreference", b"Add-MpPreference", b"DisableRealtimeMonitoring", b"DisableIOAVProtection",
+    b"DisableScriptScanning", b"DisableBehaviorMonitoring", b"IsTamperProtected",
+    b"UseLogonCredential", b"RunAsPPL", b"amsi.dll",
+    b"OpenProcessToken", b"AdjustTokenPrivileges", b"WriteProcessMemory",
+    b"VirtualAllocEx", b"CreateRemoteThread",
     b"WmiPrvSE", b"CommandLineEventConsumer", b"FilterToConsumerBinding",
     b"FromBase64String", b"DownloadString", b"Reflection.Assembly",
+    b"msbuild", b"mavinject", b"odbcconf", b"amsiInitFailed", b"AmsiUtils",
+    b"portproxy", b"Stop-Service", b"WinDefend",
+    b"169.254.169.254", b"168.63.129.16", b"192.0.0.192",
+    b"metadata.google.internal", b"metadata.azure.internal",
 ]
 
 
 def extract_plain_strings(data: bytes, min_len: int = 4) -> List[str]:
     """Extract printable ASCII and UTF-16LE strings."""
-    if min_len < 1:
-        raise ValueError("min_len must be >= 1.")
+    if not isinstance(data, (bytes, bytearray)):
+        raise ValueError("data must be raw bytes.")
+    if isinstance(min_len, bool) or not isinstance(min_len, int) or min_len < 1 or min_len > 1024:
+        raise ValueError("min_len must be an integer between 1 and 1024.")
     ascii_matches = re.findall(rb"[\x20-\x7e]{" + str(min_len).encode() + rb",}", data)
     strings = [m.decode("ascii", errors="replace") for m in ascii_matches]
 
@@ -65,6 +79,19 @@ def _decode_b64_text(decoded: bytes) -> Optional[Tuple[str, str]]:
     if (printable_count / len(decoded)) >= 0.7:
         return decoded.decode("latin-1", errors="replace"), "ascii"
     return None
+
+
+def _safe_truncate_redacted(text: str, limit: int = 120) -> str:
+    """Truncate *text* to *limit* without splitting an active [REDACTED*] placeholder tag."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    last_open = cut.rfind("[")
+    if last_open != -1 and "]" not in cut[last_open:]:
+        tail = cut[last_open:]
+        if "[REDACTED".startswith(tail) or tail.startswith("[REDACTED"):
+            cut = cut[:last_open].rstrip()
+    return cut
 
 
 def _try_decode_candidate(tok: str) -> Optional[Dict[str, Any]]:
@@ -98,7 +125,7 @@ def _try_decode_candidate(tok: str) -> Optional[Dict[str, Any]]:
     return {
         "raw_encoded": tok,
         "encoding": enc_label,
-        "decoded_preview": safe_preview[:120],
+        "decoded_preview": _safe_truncate_redacted(safe_preview, 120),
         "decoded_bytes": decoded_len,
     }
 
@@ -141,7 +168,7 @@ def detect_hex_payloads(strings: List[str]) -> List[Dict[str, Any]]:
                     safe_hex_preview = sanitize_binary_text(raw.decode("latin-1", errors="replace"))
                     hits.append({
                         "raw_hex": tok[:64],
-                        "decoded_preview": safe_hex_preview[:120],
+                        "decoded_preview": _safe_truncate_redacted(safe_hex_preview, 120),
                         "decoded_bytes": len(raw),
                     })
             except ValueError:
@@ -150,15 +177,22 @@ def detect_hex_payloads(strings: List[str]) -> List[Dict[str, Any]]:
 
 
 def scan_single_byte_xor(data: bytes) -> List[Dict[str, Any]]:
-    """Scan for target keywords obfuscated with single-byte XOR keys (1..255)."""
+    """Scan for target ASCII and UTF-16LE keywords obfuscated with single-byte XOR keys (1..255)."""
     detected_xor = []
+    keyword_variants: List[Tuple[str, str, bytes]] = []
+    for kw in INTERESTING_KEYWORDS:
+        label = kw.decode("ascii")
+        keyword_variants.append((label, "ascii", kw))
+        keyword_variants.append((label, "utf-16-le", label.encode("utf-16-le")))
+
     for key in range(1, 256):
-        for kw in INTERESTING_KEYWORDS:
-            xor_kw = bytes([b ^ key for b in kw])
+        for label, enc, kw_bytes in keyword_variants:
+            xor_kw = bytes([b ^ key for b in kw_bytes])
             offset = data.find(xor_kw)
             if offset != -1:
                 detected_xor.append({
-                    "keyword": kw.decode("ascii"),
+                    "keyword": label,
+                    "encoding": enc,
                     "key_hex": hex(key),
                     "key_dec": key,
                     "offset": hex(offset),
@@ -181,10 +215,9 @@ def execute_string_obfuscation_detector(
                 "is_obfuscated": False,
                 "note": "No binary supplied. Pass --file to scan strings.",
             }
-        p = Path(file_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"File not found: {file_path}")
-        data_bytes = p.read_bytes()
+        _, data_bytes = read_safe_binary_bytes(file_path, label="file")
+    elif not isinstance(data_bytes, (bytes, bytearray)):
+        raise ValueError("data_bytes must be raw bytes.")
 
     plain_strs = extract_plain_strings(data_bytes, min_len=min_length)
     b64_hits = detect_base64_payloads(plain_strs)
@@ -221,7 +254,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_string_obfuscation_detector(file_path=args.file, min_length=args.min_len)
+    try:
+        res = execute_string_obfuscation_detector(file_path=args.file, min_length=args.min_len)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     if not args.file and "note" in res:
         print(res["note"])
         return 0

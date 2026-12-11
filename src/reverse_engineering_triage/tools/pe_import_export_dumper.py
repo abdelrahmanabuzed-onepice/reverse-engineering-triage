@@ -12,14 +12,18 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Set
 
-from reverse_engineering_triage.tools._privacy import sanitize_binary_text
+from reverse_engineering_triage.tools._privacy import (
+    read_safe_binary_bytes,
+    sanitize_binary_text,
+)
 
 SUSPICIOUS_API_TAXONOMY = {
     "Process Injection": {
-        "VirtualAlloc", "VirtualAllocEx", "VirtualProtect", "VirtualProtectEx",
+        "VirtualAlloc", "VirtualAllocEx", "VirtualAlloc2", "VirtualProtect", "VirtualProtectEx",
         "WriteProcessMemory", "CreateRemoteThread", "QueueUserAPC", "SetThreadContext",
         "SuspendThread", "ResumeThread", "NtWriteVirtualMemory",
         "NtAllocateVirtualMemory", "NtProtectVirtualMemory", "NtMapViewOfSection",
+        "NtCreateThreadEx", "NtQueueApcThread", "CreateThreadpoolWait",
         "RtlCreateUserThread", "OpenProcess",
     },
     "Dynamic Resolution": {
@@ -33,29 +37,33 @@ SUSPICIOUS_API_TAXONOMY = {
     "Anti-Analysis & Debugging": {
         "IsDebuggerPresent", "CheckRemoteDebuggerPresent", "OutputDebugStringA",
         "NtQueryInformationProcess", "CreateToolhelp32Snapshot", "FindWindowA", "FindWindowW",
-        "IsProcessorFeaturePresent", "SetUnhandledExceptionFilter",
+        "IsProcessorFeaturePresent", "SetUnhandledExceptionFilter", "NtSetInformationThread",
     },
     "Egress & Networking": {
         "InternetOpenA", "InternetOpenW", "InternetConnectA", "WinHttpOpen",
         "WinHttpConnect", "WinHttpSendRequest", "HttpOpenRequestA", "HttpOpenRequestW",
-        "URLDownloadToFileA", "URLDownloadToFileW", "WSAStartup", "connect", "send", "recv",
+        "URLDownloadToFileA", "URLDownloadToFileW", "URLDownloadToCacheFileA", "URLDownloadToCacheFileW",
+        "WSAStartup", "WSASocketA", "WSASocketW", "connect", "send", "recv",
     },
     "System Hooking": {
         "SetWindowsHookExA", "SetWindowsHookExW", "GetAsyncKeyState",
         "GetKeyState", "RegisterHotKey",
     },
     "Credential Access": {
-        "MiniDumpWriteDump", "LsaEnumerateLogonSessions", "SamIConnect",
-        "CredEnumerateA", "CredEnumerateW", "VaultEnumerateItems", "CryptUnprotectData",
+        "MiniDumpWriteDump", "LsaEnumerateLogonSessions", "LsaRetrievePrivateData", "SamIConnect",
+        "SamQueryInformationUser", "CredEnumerateA", "CredEnumerateW", "CredReadA", "CredReadW",
+        "VaultEnumerateItems", "CryptUnprotectData",
     },
     "Defense & Telemetry Tampering": {
-        "AmsiScanBuffer", "AmsiInitialize", "EtwEventWrite", "NtTraceEvent",
+        "AmsiScanBuffer", "AmsiInitialize", "AmsiOpenSession", "EtwEventWrite", "EtwEventWriteFull", "NtTraceEvent",
     },
 }
 
 
 def dump_pe_tables(data_bytes: bytes) -> Dict[str, Any]:
     """Parse PE imports and exports using pefile."""
+    if not isinstance(data_bytes, (bytes, bytearray)):
+        raise ValueError("data_bytes must be raw bytes.")
     try:
         import pefile
     except ImportError:
@@ -98,9 +106,16 @@ def dump_pe_tables(data_bytes: bytes) -> Dict[str, Any]:
                 })
 
         flagged_apis = {k: v for k, v in flagged_apis.items() if v}
+        imphash = ""
+        if imports_dict and callable(getattr(pe, "get_imphash", None)):
+            try:
+                imphash = pe.get_imphash() or ""
+            except Exception:
+                imphash = ""
 
         return {
             "sha256": hashlib.sha256(data_bytes).hexdigest(),
+            "imphash": imphash,
             "dll_count": len(imports_dict),
             "total_imports": total_imports,
             "imports": imports_dict,
@@ -132,7 +147,9 @@ def execute_pe_import_export_dumper(
 ) -> Dict[str, Any]:
     """Execute import/export table extraction and suspicious API triage."""
     if data_bytes is not None:
-        res = dump_pe_tables(data_bytes)
+        if not isinstance(data_bytes, (bytes, bytearray)):
+            raise ValueError("data_bytes must be raw bytes.")
+        res = dump_pe_tables(bytes(data_bytes))
     elif not file_path:
         return {
             "dll_count": 0,
@@ -145,13 +162,9 @@ def execute_pe_import_export_dumper(
             "note": "No PE file supplied. Pass --file to inspect imports and exports.",
         }
     else:
-        p = Path(file_path)
-        if not p.is_file():
-            raise FileNotFoundError(f"File not found: {sanitize_binary_text(str(file_path))}")
-
-        raw = p.read_bytes()
+        p, raw = read_safe_binary_bytes(file_path, label="file")
         res = dump_pe_tables(raw)
-        res["file_name"] = p.name
+        res["file_name"] = sanitize_binary_text(p.name)
 
     if filter_suspicious:
         # Return only suspicious APIs and corresponding DLLs
@@ -179,13 +192,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Main CLI entrypoint."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    res = execute_pe_import_export_dumper(
-        file_path=args.file,
-        filter_suspicious=args.filter_suspicious
-    )
+    try:
+        res = execute_pe_import_export_dumper(
+            file_path=args.file,
+            filter_suspicious=args.filter_suspicious
+        )
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error: {sanitize_binary_text(str(exc))}", file=sys.stderr)
+        return 2
     if not args.file and "note" in res:
         print(res["note"])
         return 0
+    if res.get("error"):
+        print(f"Error: {sanitize_binary_text(str(res['error']))}", file=sys.stderr)
+        return 2
 
     print(f"File: {res.get('file_name', 'buffer')}")
     print(f"Imported DLLs: {res['dll_count']} ({res['total_imports']} total imports)")
