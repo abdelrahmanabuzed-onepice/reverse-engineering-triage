@@ -95,9 +95,16 @@ def test_pe_header_inspector_synthetic():
     assert res["dep_support"] is True
 
 
-def test_pe_import_export_dumper_system():
-    """Verify import dumper runs on python.exe or returns clean empty record."""
-    res = execute_pe_import_export_dumper(file_path=sys.executable)
+def test_pe_import_export_dumper_system(tmp_path):
+    """Verify import dumper runs on a real PE file (the interpreter on Windows, a synthetic PE elsewhere)."""
+    if sys.platform.startswith("win"):
+        target = sys.executable
+    else:
+        # sys.executable is an ELF binary (and usually a symlink) off Windows, and the
+        # tool refuses symlinked paths on purpose, so feed it a real PE file instead.
+        target = str(tmp_path / "sample.exe")
+        Path(target).write_bytes(create_synthetic_pe_bytes())
+    res = execute_pe_import_export_dumper(file_path=target)
     assert "dll_count" in res
     assert "total_imports" in res
     assert "has_suspicious_apis" in res
@@ -749,7 +756,13 @@ def test_cycle314_privacy_0_8_url_idempotency_symlink_path_scrub_and_re_guards(t
         lambda p: ["helper.dll", "evil.dll"] if str(p).endswith("sample.exe") else [],
     )
     dll_res = dll_mod.execute_dll_dependency_walker(file_path=str(app_bin), max_depth=1)
-    assert f"Users\\{priv_mod.os.getlogin()}" not in dll_res["root_file"] if hasattr(priv_mod.os, "getlogin") else True
+    # os.getlogin() raises OSError when there is no controlling terminal (CI runners,
+    # containers, systemd services), so fall back to an empty login rather than failing.
+    try:
+        _login = priv_mod.os.getlogin()
+    except OSError:
+        _login = ""
+    assert not _login or f"Users\\{_login}" not in dll_res["root_file"]
     assert "helper.dll" in dll_res["custom_dlls"]
     assert "evil.dll" in dll_res["missing_dependencies"]
     monkeypatch.undo()
