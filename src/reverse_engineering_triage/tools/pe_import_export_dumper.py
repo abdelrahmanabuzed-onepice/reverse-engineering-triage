@@ -12,6 +12,10 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Set
 
+_src_dir = str(Path(__file__).resolve().parents[2])
+if _src_dir not in sys.path:
+    sys.path.insert(0, _src_dir)
+
 from reverse_engineering_triage.tools._privacy import (
     read_safe_binary_bytes,
     sanitize_binary_text,
@@ -83,22 +87,24 @@ def dump_pe_tables(data_bytes: bytes) -> Dict[str, Any]:
 
         if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
             for entry in pe.DIRECTORY_ENTRY_IMPORT:
-                dll_name = entry.dll.decode("utf-8", errors="replace").lower()
+                dll_name = sanitize_binary_text(entry.dll.decode("utf-8", errors="replace").lower())
                 funcs = []
                 for imp in entry.imports:
-                    fn_name = imp.name.decode("utf-8", errors="replace") if imp.name else f"Ordinal({imp.ordinal})"
+                    raw_fn = imp.name.decode("utf-8", errors="replace") if imp.name else f"Ordinal({imp.ordinal})"
+                    fn_name = sanitize_binary_text(raw_fn)
                     funcs.append(fn_name)
                     total_imports += 1
 
                     for cat, api_set in SUSPICIOUS_API_TAXONOMY.items():
                         if fn_name in api_set:
                             flagged_apis[cat].append(f"{dll_name}!{fn_name}")
-                imports_dict[dll_name] = funcs
+                imports_dict.setdefault(dll_name, []).extend(funcs)
 
         exports_list: List[Dict[str, Any]] = []
         if hasattr(pe, "DIRECTORY_ENTRY_EXPORT"):
             for exp in pe.DIRECTORY_ENTRY_EXPORT.symbols:
-                fn_name = exp.name.decode("utf-8", errors="replace") if exp.name else None
+                raw_exp = exp.name.decode("utf-8", errors="replace") if exp.name else None
+                fn_name = sanitize_binary_text(raw_exp) if raw_exp is not None else None
                 exports_list.append({
                     "name": fn_name,
                     "ordinal": exp.ordinal,
@@ -114,6 +120,7 @@ def dump_pe_tables(data_bytes: bytes) -> Dict[str, Any]:
                 imphash = ""
 
         return {
+            "is_pe": True,
             "sha256": hashlib.sha256(data_bytes).hexdigest(),
             "imphash": imphash,
             "dll_count": len(imports_dict),
@@ -126,6 +133,7 @@ def dump_pe_tables(data_bytes: bytes) -> Dict[str, Any]:
         }
     except Exception as exc:
         return {
+            "is_pe": False,
             "error": sanitize_binary_text(f"PE parsing failed: {exc}"),
             "dll_count": 0,
             "total_imports": 0,

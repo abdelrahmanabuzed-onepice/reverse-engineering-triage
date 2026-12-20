@@ -4,11 +4,17 @@ Scans binary files for embedded cryptographic algorithm artifacts, including
 AES S-Boxes, MD5/SHA state vectors, ChaCha20 constants, and CRC polynomials.
 """
 
+from __future__ import annotations
+
 import sys
 import struct
 import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
+
+_src_dir = str(Path(__file__).resolve().parents[2])
+if _src_dir not in sys.path:
+    sys.path.insert(0, _src_dir)
 
 from reverse_engineering_triage.tools._privacy import (
     read_safe_binary_bytes,
@@ -61,8 +67,9 @@ CRYPTO_SIGNATURES = [
     {
         "name": "CRC32 Standard Polynomial (Reversed)",
         "algorithm": "CRC32",
+        "category": "Checksum",
         "pattern": struct.pack("<I", 0xEDB88320),
-        "description": "Standard Ethernet / ZIP reversed CRC-32 polynomial constant.",
+        "description": "Non-cryptographic standard Ethernet / ZIP reversed CRC-32 polynomial constant.",
     },
     {
         "name": "ChaCha20 / Salsa20 128-bit Constant",
@@ -104,17 +111,26 @@ CRYPTO_SIGNATURES = [
 
 
 def scan_bytes_for_crypto(data: bytes) -> List[Dict[str, Any]]:
-    """Scan byte sequence for registered cryptographic constants."""
+    """Scan byte sequence for registered cryptographic and checksum constants."""
     matches = []
-    for sig in CRYPTO_SIGNATURES:
+    # Scan longer signatures (e.g. 20-byte SHA-1) before strict prefixes (16-byte MD5 sharing H0..H3)
+    ordered_sigs = sorted(CRYPTO_SIGNATURES, key=lambda s: len(s["pattern"]), reverse=True)
+    sha1_offsets: set = set()
+    for sig in ordered_sigs:
         pattern = sig["pattern"]
         start = 0
         while True:
             offset = data.find(pattern, start)
             if offset == -1:
                 break
+            if sig["algorithm"] == "SHA-1":
+                sha1_offsets.add(offset)
+            elif sig["algorithm"] == "MD5" and offset in sha1_offsets:
+                start = offset + 1
+                continue
             matches.append({
                 "algorithm": sig["algorithm"],
+                "category": sig.get("category", "Cryptography"),
                 "constant_name": sig["name"],
                 "offset_dec": offset,
                 "offset_hex": hex(offset),
@@ -122,6 +138,7 @@ def scan_bytes_for_crypto(data: bytes) -> List[Dict[str, Any]]:
                 "description": sig["description"],
             })
             start = offset + 1
+    matches.sort(key=lambda m: (m["offset_dec"], m["algorithm"]))
     return matches
 
 

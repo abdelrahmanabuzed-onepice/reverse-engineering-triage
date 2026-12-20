@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=64.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "reverse-engineering-triage"
-version = "1.0.0"
+version = "1.1.0"
 description = "Binary static analysis, PE header inspection, entropy profiling, and reverse engineering triage toolkit."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -33,3 +33,7 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+filterwarnings = [
+    "error",
+    "ignore::pytest.PytestWarning:anyio.*",
+]

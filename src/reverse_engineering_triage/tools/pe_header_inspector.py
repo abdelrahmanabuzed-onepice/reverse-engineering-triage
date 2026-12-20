@@ -12,6 +12,10 @@ import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List
 
+_src_dir = str(Path(__file__).resolve().parents[2])
+if _src_dir not in sys.path:
+    sys.path.insert(0, _src_dir)
+
 from reverse_engineering_triage.tools._privacy import (
     read_safe_binary_bytes,
     sanitize_binary_text,
@@ -108,7 +112,7 @@ def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
     has_tls_directory = False
     has_clr_header = False
 
-    if size_opt_hdr >= 28 and opt_offset + size_opt_hdr <= len(raw_bytes):
+    if size_opt_hdr >= 32 and opt_offset + size_opt_hdr <= len(raw_bytes):
         opt_magic = struct.unpack_from("<H", raw_bytes, opt_offset)[0]
         if opt_magic in (0x010B, 0x020B):
             is_pe32_plus = opt_magic == 0x020B
@@ -163,7 +167,21 @@ def parse_pe_bytes(raw_bytes: bytes) -> Dict[str, Any]:
                 entrypoint_in_rwx_section = True
         if raw_size > 0 and raw_ptr + raw_size <= len(raw_bytes):
             mapped_end = max(mapped_end, raw_ptr + raw_size)
+    auth_cert_span: Optional[tuple] = None
+    if size_opt_hdr >= 32 and opt_offset + size_opt_hdr <= len(raw_bytes) and opt_magic in (0x010B, 0x020B):
+        rva_count_rel = 108 if opt_magic == 0x020B else 92
+        dd_rel = rva_count_rel + 4
+        sec_entry_end_rel = dd_rel + (4 * 8) + 8
+        if size_opt_hdr >= sec_entry_end_rel:
+            num_rvas = struct.unpack_from("<I", raw_bytes, opt_offset + rva_count_rel)[0]
+            if num_rvas > 4:
+                c_off, c_sz = struct.unpack_from("<II", raw_bytes, opt_offset + dd_rel + 32)
+                if c_off > 0 and c_sz > 0 and c_off + c_sz <= len(raw_bytes):
+                    auth_cert_span = (c_off, c_sz)
+
     overlay_bytes = max(0, len(raw_bytes) - mapped_end) if mapped_end <= len(raw_bytes) else 0
+    if auth_cert_span is not None and auth_cert_span[0] >= mapped_end and overlay_bytes >= auth_cert_span[1]:
+        overlay_bytes -= auth_cert_span[1]
 
     pdb_paths = extract_pdb_debug_paths(raw_bytes)
     missing_mitigations: List[str] = []

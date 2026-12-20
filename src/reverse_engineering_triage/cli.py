@@ -3,10 +3,14 @@
 Exposes subcommands for all 10 binary analysis and triage tools.
 """
 
+from __future__ import annotations
+
 import sys
 import argparse
 from pathlib import Path
 from typing import Optional, List
+
+__version__ = "1.1.0"
 
 _src_dir = str(Path(__file__).resolve().parent.parent)
 if _src_dir not in sys.path:
@@ -60,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="re-triage-cli",
         description="Reverse Engineering Triage: Binary inspection, PE forensics, entropy, and opcode triage suite."
     )
+    parser.add_argument("--version", action="version", version=f"Reverse Engineering Triage v{__version__}")
     subparsers = parser.add_subparsers(dest="subcommand", help="Available triage subcommands")
 
     subparsers.add_parser(

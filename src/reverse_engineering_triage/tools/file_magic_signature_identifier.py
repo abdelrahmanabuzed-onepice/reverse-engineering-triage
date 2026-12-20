@@ -4,10 +4,16 @@ Analyzes file prefix signatures and structural headers to identify binary
 file formats, container packaging, and document architectures.
 """
 
+from __future__ import annotations
+
 import sys
 import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
+
+_src_dir = str(Path(__file__).resolve().parents[2])
+if _src_dir not in sys.path:
+    sys.path.insert(0, _src_dir)
 
 from reverse_engineering_triage.tools._privacy import (
     read_safe_binary_bytes,

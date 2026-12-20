@@ -1,7 +1,7 @@
 """String obfuscation detector for binary triage and analysis.
 
-Scans binary data for embedded plain strings, base64-encoded payloads,
-single-byte XOR obfuscated keywords, and stack-string constructs.
+Scans binary data for embedded plain strings, base64/zlib payloads,
+hex-encoded strings, and single-byte XOR obfuscated keywords.
 """
 
 from __future__ import annotations
@@ -15,6 +15,10 @@ import logging
 import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
+
+_src_dir = str(Path(__file__).resolve().parents[2])
+if _src_dir not in sys.path:
+    sys.path.insert(0, _src_dir)
 
 from reverse_engineering_triage.tools._privacy import (
     read_safe_binary_bytes,
@@ -176,23 +180,38 @@ def detect_hex_payloads(strings: List[str]) -> List[Dict[str, Any]]:
     return hits
 
 
+_ALL_BYTES = bytes(range(256))
+_XOR_TABLES = [bytes.maketrans(_ALL_BYTES, bytes(b ^ key for b in range(256))) for key in range(256)]
+_ORDERED_KEYWORDS = sorted(INTERESTING_KEYWORDS, key=len, reverse=True)
+_ASCII_KW_RE = re.compile(b"|".join(re.escape(kw) for kw in _ORDERED_KEYWORDS))
+_UTF16_KW_RE = re.compile(b"|".join(re.escape(kw.decode("ascii").encode("utf-16-le")) for kw in _ORDERED_KEYWORDS))
+_KEYWORD_VARIANTS: List[Tuple[str, str, bytes]] = []
+for _kw in INTERESTING_KEYWORDS:
+    _lbl = _kw.decode("ascii")
+    _KEYWORD_VARIANTS.append((_lbl, "ascii", _kw))
+    _KEYWORD_VARIANTS.append((_lbl, "utf-16-le", _lbl.encode("utf-16-le")))
+
+
 def scan_single_byte_xor(data: bytes) -> List[Dict[str, Any]]:
     """Scan for target ASCII and UTF-16LE keywords obfuscated with single-byte XOR keys (1..255)."""
-    detected_xor = []
-    keyword_variants: List[Tuple[str, str, bytes]] = []
-    for kw in INTERESTING_KEYWORDS:
-        label = kw.decode("ascii")
-        keyword_variants.append((label, "ascii", kw))
-        keyword_variants.append((label, "utf-16-le", label.encode("utf-16-le")))
+    detected_xor: List[Dict[str, Any]] = []
+    if not data:
+        return detected_xor
 
     for key in range(1, 256):
-        for label, enc, kw_bytes in keyword_variants:
-            xor_kw = bytes([b ^ key for b in kw_bytes])
-            offset = data.find(xor_kw)
+        decoded = data.translate(_XOR_TABLES[key])
+        has_ascii = bool(_ASCII_KW_RE.search(decoded))
+        has_utf16 = bool(_UTF16_KW_RE.search(decoded))
+        if not (has_ascii or has_utf16):
+            continue
+        for label, enc_label, kw_bytes in _KEYWORD_VARIANTS:
+            if (enc_label == "ascii" and not has_ascii) or (enc_label == "utf-16-le" and not has_utf16):
+                continue
+            offset = decoded.find(kw_bytes)
             if offset != -1:
                 detected_xor.append({
                     "keyword": label,
-                    "encoding": enc,
+                    "encoding": enc_label,
                     "key_hex": hex(key),
                     "key_dec": key,
                     "offset": hex(offset),
@@ -266,12 +285,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"Total Bytes: {res['total_scanned_bytes']}")
     print(f"Plain Strings Extracted: {res['plain_strings_count']}")
     print(f"Base64 Candidates: {res['base64_candidates_count']}")
+    print(f"Hex Candidates: {res['hex_candidates_count']}")
     print(f"XOR Encoded Keywords: {res['xor_obfuscated_count']}")
     print(f"Obfuscation Indicator: {'DETECTED' if res['is_obfuscated'] else 'CLEAN'}")
     for hit in res["xor_obfuscated_matches"]:
         print(f"  [+] XOR Key {hit['key_hex']}: Found '{hit['keyword']}' at {hit['offset']}")
     for b64 in res["base64_candidates"]:
         print(f"  [+] Base64 Decoded: '{b64['decoded_preview']}' ({b64['decoded_bytes']} bytes)")
+    for hx in res["hex_candidates"]:
+        print(f"  [+] Hex Decoded: '{hx['decoded_preview']}' ({hx['decoded_bytes']} bytes)")
     return 0
 
 

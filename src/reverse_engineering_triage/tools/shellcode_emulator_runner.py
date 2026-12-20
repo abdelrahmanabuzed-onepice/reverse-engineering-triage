@@ -4,11 +4,17 @@ Safely evaluates machine code byte buffers for null bytes, NOP sleds,
 Get-PC call-pop patterns, floating-point environment tricks, and syscalls.
 """
 
+from __future__ import annotations
+
 import re
 import sys
 import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
+
+_src_dir = str(Path(__file__).resolve().parents[2])
+if _src_dir not in sys.path:
+    sys.path.insert(0, _src_dir)
 
 from reverse_engineering_triage.tools._privacy import (
     read_safe_binary_bytes,
@@ -71,15 +77,17 @@ def analyze_shellcode_bytes(data: bytes) -> Dict[str, Any]:
     # INT3 breakpoints (0xCC)
     int3_count = data.count(b"\xcc")
 
-    # 5. Alphanumeric check
+    # 5. Alphanumeric / printable ASCII text check
     alphanumeric_count = sum(
         1 for b in data if (0x30 <= b <= 0x39) or (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A)
     )
     is_pure_alphanumeric = (alphanumeric_count == total_len)
+    is_printable_text = all((32 <= b <= 126) or b in (9, 10, 13) for b in data)
 
-    # Triage classification
+    # Triage classification (plain ASCII text without PIC/syscall/NOP/INT3 patterns is not anomalous shellcode)
+    has_exec_patterns = bool(get_pc_findings or syscall_findings or longest_nop >= 4 or int3_count >= 2)
     indicators = 0
-    if not has_nulls:
+    if not has_nulls and (has_exec_patterns or not is_printable_text):
         indicators += 1
     if get_pc_findings:
         indicators += 2
@@ -129,8 +137,7 @@ def execute_shellcode_emulator_runner(
             raise ValueError("data_bytes must be raw bytes.")
         data_bytes = bytes(data_bytes)
     else:
-        # Default sample buffer with Get-PC sequence: call $+5; pop eax; nop nop
-        data_bytes = bytes.fromhex("e800000000589090909031c0c3")
+        raise ValueError("No input supplied. Pass --file or --hex (or data_bytes).")
 
     return analyze_shellcode_bytes(data_bytes)
 

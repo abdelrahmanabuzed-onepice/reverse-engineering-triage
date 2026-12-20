@@ -15,6 +15,10 @@ from pathlib import Path
 from collections import Counter
 from typing import Dict, Any, Optional, List, Tuple
 
+_src_dir = str(Path(__file__).resolve().parents[2])
+if _src_dir not in sys.path:
+    sys.path.insert(0, _src_dir)
+
 from reverse_engineering_triage.tools._privacy import (
     read_safe_binary_bytes,
     sanitize_binary_text,
@@ -23,25 +27,30 @@ from reverse_engineering_triage.tools._privacy import (
 logger = logging.getLogger("re_triage.entropy_packer")
 _MAX_PE_SECTIONS = 96
 
-PACKER_SIGNATURES = {
-    "UPX": [b"UPX0", b"UPX1", b"UPX2", b"UPX!"],
-    "Themida": [b".themida", b"Themida"],
-    "VMProtect": [b".vmp0", b".vmp1", b".vmp2"],
-    "ASPack": [b".aspack", b"ASPack"],
-    "PECompact": [b"PEC2", b"PECompact2"],
-    "NsPack": [b".nsp0", b".nsp1", b".nsp2"],
-    "MPRESS": [b".MPRESS1", b".MPRESS2"],
-    "Enigma": [b".enigma1", b".enigma2"],
-    "PyInstaller": [b"MEI\x0c\x0b\x0a\x0b\x0e"],
-    "PyArmor": [b"pyarmor", b"__pyarmor__"],
-    "ConfuserEx": [b"ConfuserEx"],
-    "NSIS": [b"NullsoftInst"],
-    "InnoSetup": [b"Inno Setup Setup Data"],
-    "Py2Exe": [b"PY2EXE_VERBOSE"],
-    "ASProtect": [b".adata", b"ASProtect"],
-    "Obsidium": [b".obsidiu"],
-    "MEW": [b"MEW\x00", b".MEW"],
+_SECTION_PACKER_MARKERS = {
+    "UPX": (b"UPX0", b"UPX1", b"UPX2"),
+    "Themida": (b".themida",),
+    "VMProtect": (b".vmp0", b".vmp1", b".vmp2"),
+    "ASPack": (b".aspack",),
+    "PECompact": (b"PEC2", b"PECompact2"),
+    "NsPack": (b".nsp0", b".nsp1", b".nsp2"),
+    "MPRESS": (b".MPRESS1", b".MPRESS2"),
+    "Enigma": (b".enigma1", b".enigma2"),
+    "ASProtect": (b".adata",),
+    "Obsidium": (b".obsidiu",),
+    "MEW": (b"MEW\x00", b".MEW"),
 }
+
+_PAYLOAD_PACKER_MARKERS = {
+    "UPX": (b"UPX!",),
+    "PyInstaller": (b"MEI\x0c\x0b\x0a\x0b\x0e",),
+    "PyArmor": (b"__pyarmor__", b"pyarmor"),
+    "ConfuserEx": (b"ConfuserEx",),
+    "NSIS": (b"NullsoftInst",),
+    "InnoSetup": (b"Inno Setup Setup Data",),
+    "Py2Exe": (b"PY2EXE_VERBOSE",),
+}
+PACKER_SIGNATURES = {**_SECTION_PACKER_MARKERS, **_PAYLOAD_PACKER_MARKERS}
 
 
 def calculate_shannon_entropy(data: bytes) -> float:
@@ -107,13 +116,36 @@ def extract_pe_sections(raw_bytes: bytes) -> List[Dict[str, Any]]:
         return []
 
 
+def _authenticode_cert_span(raw_bytes: bytes, coff_offset: int, size_opt_hdr: int) -> Optional[Tuple[int, int]]:
+    """Return in-file (offset, size) of DataDirectory[4] Authenticode table if valid within raw_bytes."""
+    opt_offset = coff_offset + 20
+    if size_opt_hdr < 32 or opt_offset + size_opt_hdr > len(raw_bytes):
+        return None
+    opt_magic = struct.unpack_from("<H", raw_bytes, opt_offset)[0]
+    if opt_magic not in (0x010B, 0x020B):
+        return None
+    rva_count_rel = 108 if opt_magic == 0x020B else 92
+    dd_rel = rva_count_rel + 4
+    sec_entry_end_rel = dd_rel + (4 * 8) + 8
+    if size_opt_hdr < sec_entry_end_rel:
+        return None
+    num_rvas = struct.unpack_from("<I", raw_bytes, opt_offset + rva_count_rel)[0]
+    if num_rvas <= 4:
+        return None
+    cert_off, cert_sz = struct.unpack_from("<II", raw_bytes, opt_offset + dd_rel + 32)
+    if cert_off > 0 and cert_sz > 0 and cert_off + cert_sz <= len(raw_bytes):
+        return cert_off, cert_sz
+    return None
+
+
 def inspect_pe_overlay(raw_bytes: bytes, threshold: float = 7.0) -> Dict[str, Any]:
-    """Detect appended PE overlay data beyond the last physical section and measure its entropy."""
+    """Detect appended PE overlay data beyond sections (excluding in-file Authenticode signature)."""
     empty = {
         "has_overlay": False,
         "overlay_bytes": 0,
         "overlay_entropy": 0.0,
         "overlay_high_entropy": False,
+        "authenticode_bytes_excluded": 0,
     }
     if len(raw_bytes) < 64 or raw_bytes[:2] != b"MZ":
         return empty
@@ -135,13 +167,25 @@ def inspect_pe_overlay(raw_bytes: bytes, threshold: float = 7.0) -> Dict[str, An
                 mapped_end = max(mapped_end, raw_ptr + raw_size)
         if mapped_end >= len(raw_bytes):
             return empty
-        overlay = raw_bytes[mapped_end:]
+
+        cert_span = _authenticode_cert_span(raw_bytes, coff_offset, size_opt_hdr)
+        cert_excluded = 0
+        if cert_span is not None and cert_span[0] >= mapped_end:
+            c_off, c_sz = cert_span
+            overlay = raw_bytes[mapped_end:c_off] + raw_bytes[c_off + c_sz:]
+            cert_excluded = c_sz
+        else:
+            overlay = raw_bytes[mapped_end:]
+
+        if not overlay:
+            return {**empty, "authenticode_bytes_excluded": cert_excluded}
         overlay_entropy = calculate_shannon_entropy(overlay)
         return {
             "has_overlay": True,
             "overlay_bytes": len(overlay),
             "overlay_entropy": overlay_entropy,
             "overlay_high_entropy": len(overlay) >= 256 and overlay_entropy >= threshold,
+            "authenticode_bytes_excluded": cert_excluded,
         }
     except Exception as exc:
         logger.debug("PE overlay inspection skipped: %s", exc)
@@ -177,14 +221,33 @@ def execute_binary_entropy_packer_detector(
     detected_packers = []
     data_lower = data_bytes.lower()
 
-    for packer_name, sig_list in PACKER_SIGNATURES.items():
-        for sig in sig_list:
-            if sig.lower() in data_lower:
+    # Check payload-specific packer signatures (safe across whole buffer)
+    for packer_name, sig_list in _PAYLOAD_PACKER_MARKERS.items():
+        if any(sig.lower() in data_lower for sig in sig_list):
+            if packer_name not in detected_packers:
+                detected_packers.append(packer_name)
+
+    # Check section-marker signatures: strictly against parsed PE section names when sections exist,
+    # or header/raw buffer only when no PE section headers are parsed (e.g. stripped stub fragments).
+    if sections:
+        sec_names_lower = [sec["name"].lower() for sec in sections]
+        for packer_name, markers in _SECTION_PACKER_MARKERS.items():
+            if any(m.lower().decode("latin-1") in sn for sn in sec_names_lower for m in markers):
                 if packer_name not in detected_packers:
                     detected_packers.append(packer_name)
-                break
+    else:
+        raw_section_sigs = {
+            **_SECTION_PACKER_MARKERS,
+            "Themida": (b".themida", b"Themida"),
+            "ASPack": (b".aspack", b"ASPack"),
+            "ASProtect": (b".adata", b"ASProtect"),
+        }
+        for packer_name, markers in raw_section_sigs.items():
+            if any(m.lower() in data_lower for m in markers):
+                if packer_name not in detected_packers:
+                    detected_packers.append(packer_name)
 
-    # Check section names
+    # Check section names for short prefixes
     for sec in sections:
         sec_name = sec["name"].upper()
         if "UPX" in sec_name and "UPX" not in detected_packers:

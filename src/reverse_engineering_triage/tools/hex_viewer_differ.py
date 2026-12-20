@@ -4,11 +4,16 @@ Generates structured canonical hex views with ASCII sidebars and performs
 byte-by-byte side-by-side binary diff analysis.
 """
 
+from __future__ import annotations
+
 import sys
 import argparse
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
 
+_src_dir = str(Path(__file__).resolve().parents[2])
+if _src_dir not in sys.path:
+    sys.path.insert(0, _src_dir)
 
 from reverse_engineering_triage.tools._privacy import (
     read_safe_binary_bytes,
@@ -92,7 +97,7 @@ def execute_hex_viewer_differ(
         _, bytes_a = read_safe_binary_bytes(file_a, label="File A")
 
     if bytes_a is None:
-        bytes_a = b"Network and Reverse Engineering Triage Toolkit - Sample Hex Buffer"
+        raise ValueError("No binary input supplied. Pass --file (or data_a).")
 
     hex_rows = dump_hex_view(bytes_a, base_offset=offset, length=length)
 
